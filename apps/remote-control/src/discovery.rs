@@ -1,0 +1,239 @@
+//! LAN discovery. A computer answers queries on UDP port `PORT` with its
+//! device id, name and iroh port; nothing secret. The lobby broadcasts a
+//! query on every IPv4 network every few seconds and collects the answers.
+//! The query comes from the asker (not the host announcing itself) because
+//! Windows Firewall lets unicast answers to one's own broadcast back in, so
+//! only the answering side needs an inbound rule, which it needs for direct
+//! connections anyway. A query carries the asker's device id, so a computer
+//! whose window is closed (service mode) can answer only devices it lists.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use anyhow::Result;
+use iroh::{Endpoint, EndpointId};
+use rc_net::discovery as proto_disc;
+use rc_proto::proto;
+
+use crate::log;
+
+pub use rc_net::discovery::{Found, PORT};
+
+/// Detects whether this Windows PC is a laptop or desktop using native Win32
+/// power platform role (`PowerDeterminePlatformRoleEx`) with a battery fallback.
+/// Cached for the lifetime of the process (zero WMI, zero admin rights).
+pub fn local_device_form() -> u8 {
+    static FORM: OnceLock<u8> = OnceLock::new();
+    #[cfg(windows)]
+    return *FORM.get_or_init(detect_windows_form);
+    #[cfg(target_os = "linux")]
+    return *FORM.get_or_init(|| proto::FORM_UNKNOWN);
+    #[cfg(target_os = "macos")]
+    *FORM.get_or_init(|| if crate::macsys::has_battery() { proto::FORM_LAPTOP } else { proto::FORM_DESKTOP })
+}
+
+#[cfg(windows)]
+fn detect_windows_form() -> u8 {
+    use windows::Win32::System::Power::{
+        GetSystemPowerStatus, POWER_PLATFORM_ROLE_V2, PlatformRoleAppliancePC, PlatformRoleDesktop,
+        PlatformRoleEnterpriseServer, PlatformRoleMobile, PlatformRoleSOHOServer, PlatformRoleSlate,
+        PlatformRoleWorkstation, PowerDeterminePlatformRoleEx, SYSTEM_POWER_STATUS,
+    };
+    let role = unsafe { PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_V2) };
+    if role == PlatformRoleMobile || role == PlatformRoleSlate {
+        return proto::FORM_LAPTOP;
+    }
+    if role == PlatformRoleDesktop
+        || role == PlatformRoleWorkstation
+        || role == PlatformRoleEnterpriseServer
+        || role == PlatformRoleSOHOServer
+        || role == PlatformRoleAppliancePC
+    {
+        return proto::FORM_DESKTOP;
+    }
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok()
+        && ps.BatteryFlag != 128
+        && ps.BatteryFlag != 255
+    {
+        return proto::FORM_LAPTOP;
+    }
+    proto::FORM_DESKTOP
+}
+
+/// Decides per asker whether to answer, and with which name.
+pub type Answerer = Arc<dyn Fn(Option<EndpointId>) -> Option<String> + Send + Sync>;
+
+/// Answers queries until the endpoint closes. Logs and gives up if the port
+/// is taken (another remote-control on this computer answers already).
+pub fn respond(ep: Endpoint, answer: Answerer) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let form = local_device_form();
+        log!("answering LAN discovery on UDP port {PORT}");
+        if let Err(e) = proto_disc::respond_until_closed(ep, move |asker| {
+            answer(asker).map(|name| (name, form))
+        })
+        .await
+        {
+            log!("LAN discovery off: UDP port {PORT}: {e}");
+        }
+    })
+}
+
+/// Whether an adapter label looks like a local host-only / VM virtual switch
+/// (WSL, Hyper-V, VMware, VirtualBox, Docker) that should never shadow a
+/// physical LAN reply from the same peer.
+fn is_virtual_adapter_label(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    ["vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "docker"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// This computer's IPv4 networks: `(own address, broadcast address, priority rank)`.
+/// Lower rank wins when the same peer answers on multiple interfaces:
+/// `0` = physical with default gateway, `1` = other non-virtual, `2` = virtual/VM.
+fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
+    let mut v = Vec::new();
+    for i in netdev::get_interfaces() {
+        if !i.is_up() || i.is_loopback() {
+            continue;
+        }
+        let label = format!(
+            "{} {} {}",
+            i.name,
+            i.friendly_name.as_deref().unwrap_or(""),
+            i.description.as_deref().unwrap_or("")
+        );
+        let rank = if is_virtual_adapter_label(&label) {
+            2
+        } else if i.gateway.is_some() {
+            0
+        } else {
+            1
+        };
+        for n in &i.ipv4 {
+            if n.prefix_len() < 32 && !n.addr().is_link_local() {
+                v.push((n.addr(), n.broadcast(), rank));
+            }
+        }
+    }
+    v.sort_by_key(|&(_, _, rank)| rank);
+    v
+}
+
+/// Broadcasts one query on every network and collects answers for `wait`.
+/// Answers from this computer are left out.
+pub async fn scan(wait: Duration, me: &EndpointId) -> Result<Vec<Found>> {
+    let nets = networks();
+    proto_disc::scan_ranked_ifaces(wait, me, &nets, &[]).await
+}
+
+/// Query only distinct, already saved private IPv4 addresses (including routed
+/// CGNAT overlays such as Tailscale); never expand an address into a subnet.
+pub(crate) fn saved_query_ips(saved: &[SocketAddr]) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    for addr in saved {
+        let SocketAddr::V4(addr) = addr else { continue };
+        let ip = *addr.ip();
+        if addr.port() != 0 && (ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _]))
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+            if ips.len() == 4 { break; }
+        }
+    }
+    ips
+}
+
+fn changed_port_answer(
+    packet: &[u8], from: SocketAddr, asked: &[Ipv4Addr], peer: &EndpointId, tried: &[SocketAddr],
+) -> Option<SocketAddr> {
+    let SocketAddr::V4(src) = from else { return None };
+    if src.port() != PORT || !asked.contains(src.ip()) { return None; }
+    let found = proto_disc::parse_answer(packet, from)?;
+    (found.id == *peer && found.addr.port() != 0 && !tried.contains(&found.addr)).then_some(found.addr)
+}
+
+/// Do not use the lobby scan: it always broadcasts. The reply is a candidate
+/// port for the expected peer's authenticated meet dial, never a presence event.
+pub(crate) async fn saved_port_hint(
+    me: &EndpointId, peer: &EndpointId, ips: &[Ipv4Addr], tried: &[SocketAddr],
+) -> Option<SocketAddr> {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+        let query = proto_disc::query_packet(me);
+        let mut asked = Vec::new();
+        for &ip in ips.iter().take(4) {
+            if socket.send_to(&query, (ip, PORT)).await.is_ok() { asked.push(ip); }
+        }
+        if asked.is_empty() { return None; }
+        let mut buf = [0; 512];
+        for _ in 0..16 {
+            match socket.recv_from(&mut buf).await {
+                Ok((n, from)) => {
+                    if let Some(addr) = changed_port_answer(&buf[..n], from, &asked, peer, tried) {
+                        return Some(addr);
+                    }
+                }
+                // One unreachable target must not hide another target's answer on Windows.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused) => {}
+                Err(_) => break,
+            }
+        }
+        None
+    }).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saved_refresh_queries_only_distinct_saved_private_v4() {
+        let addrs: Vec<SocketAddr> = ["100.63.255.255:1", "100.64.0.1:0", "100.64.0.2:1",
+            "100.64.0.2:2", "100.127.255.254:3", "100.128.0.1:3", "127.0.0.1:4",
+            "169.254.0.1:1", "8.8.8.8:5", "[fd00::1]:6", "192.168.1.2:7",
+            "172.16.2.1:8", "10.0.0.1:9"].map(|s| s.parse().unwrap()).into();
+        assert_eq!(saved_query_ips(&addrs), ["100.64.0.2", "100.127.255.254", "192.168.1.2",
+            "172.16.2.1"].map(|s| s.parse::<Ipv4Addr>().unwrap()));
+    }
+
+    #[test]
+    fn saved_refresh_accepts_only_a_changed_port_for_the_queried_peer() {
+        let peer = iroh::SecretKey::from_bytes(&[21; 32]).public();
+        let other = iroh::SecretKey::from_bytes(&[22; 32]).public();
+        let ip = Ipv4Addr::new(100, 80, 1, 4);
+        let from = SocketAddr::from((ip, PORT));
+        let old = SocketAddr::from((ip, 61505));
+        let answer = |id, port| proto_disc::answer_packet(id, port, "", proto::FORM_UNKNOWN);
+        let parse = |p: &[u8], src| changed_port_answer(p, src, &[ip], &peer, &[old]);
+        let fresh = answer(&peer, 57872);
+        assert_eq!(parse(&fresh, from), Some(SocketAddr::from((ip, 57872))));
+        assert_eq!(parse(&answer(&peer, old.port()), from), None);
+        assert_eq!(parse(&answer(&peer, 0), from), None);
+        assert_eq!(parse(&answer(&other, 57872), from), None);
+        assert_eq!(parse(&fresh, SocketAddr::from((ip, PORT - 1))), None);
+        assert_eq!(parse(&fresh, SocketAddr::from((Ipv4Addr::new(100, 80, 1, 5), PORT))), None);
+    }
+
+    #[test]
+    fn packets_round_trip() {
+        let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let from: SocketAddr = "192.168.0.5:47821".parse().unwrap();
+        let p = proto_disc::answer_packet(&id, 50123, "笔记本", proto::FORM_LAPTOP);
+        let f = proto_disc::parse_answer(&p, from).unwrap();
+        assert_eq!(f, Found { id, name: "笔记本".into(), addr: "192.168.0.5:50123".parse().unwrap(), form: proto::FORM_LAPTOP });
+        let legacy = proto_disc::answer_packet(&id, 50123, "笔记本", proto::FORM_UNKNOWN);
+        assert_eq!(proto_disc::parse_answer(&legacy, from).unwrap().form, proto::FORM_UNKNOWN);
+        assert!(proto_disc::parse_answer(&p[..20], from).is_none());
+        let q = proto_disc::query_packet(&id);
+        assert!(proto_disc::parse_answer(&q, from).is_none());
+        assert_eq!(proto_disc::parse_query(&q), Some(Some(id)));
+        // A query from phase 1, without the asker.
+        assert_eq!(proto_disc::parse_query(&q[..5]), Some(None));
+        assert_eq!(proto_disc::parse_query(&p), None);
+    }
+}

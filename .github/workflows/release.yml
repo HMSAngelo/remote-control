@@ -1,0 +1,416 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "pc-v*"
+      - "android-v*"
+      - "macos-v*"
+      - "linux-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1); leave empty to build only"
+        required: false
+        default: ""
+      target:
+        description: "Which client(s) to build"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - all
+          - pc
+          - android
+          - macos
+          - linux
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      build_windows: ${{ steps.detect.outputs.build_windows }}
+      build_android: ${{ steps.detect.outputs.build_android }}
+      build_macos: ${{ steps.detect.outputs.build_macos }}
+      build_linux: ${{ steps.detect.outputs.build_linux }}
+    steps:
+      - id: detect
+        shell: bash
+        run: |
+          TAG=""
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+
+          # Strip pc- / android- / macos- / linux- / v prefix so build scripts receive pure semver
+          VERSION="${TAG#pc-}"
+          VERSION="${VERSION#android-}"
+          VERSION="${VERSION#macos-}"
+          VERSION="${VERSION#linux-}"
+          VERSION="${VERSION#v}"
+
+          TARGET="${{ inputs.target || 'auto' }}"
+          if [[ "$TARGET" == "auto" ]]; then
+            if [[ "$TAG" == pc-v* ]]; then
+              TARGET="pc"
+            elif [[ "$TAG" == android-v* ]]; then
+              TARGET="android"
+            elif [[ "$TAG" == macos-v* ]]; then
+              TARGET="macos"
+            elif [[ "$TAG" == linux-v* ]]; then
+              TARGET="linux"
+            else
+              TARGET="all"
+            fi
+          fi
+
+          BUILD_WINDOWS="false"
+          BUILD_ANDROID="false"
+          BUILD_MACOS="false"
+          BUILD_LINUX="false"
+          case "$TARGET" in
+            all)
+              BUILD_WINDOWS="true"
+              BUILD_ANDROID="true"
+              BUILD_MACOS="true"
+              BUILD_LINUX="true"
+              ;;
+            pc)
+              BUILD_WINDOWS="true"
+              ;;
+            android)
+              BUILD_ANDROID="true"
+              ;;
+            macos)
+              BUILD_MACOS="true"
+              ;;
+            linux)
+              BUILD_LINUX="true"
+              ;;
+          esac
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
+          echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
+          echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
+          echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX}"
+
+  windows:
+    needs: [plan]
+    if: needs.plan.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test identity and stream crates
+        run: cargo test --locked -p rc-ident -p rc-stream
+
+      - name: Test Windows updater
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
+
+      - name: Test display fallback without hardware
+        shell: pwsh
+        run: |
+          function Test-DisplayFallback($package, $target, $filter) {
+            cargo test --locked -p $package @target $filter | Tee-Object -Variable result
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($result -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) {
+              throw "Expected display fallback tests in $package ($filter); none ran without skips"
+            }
+          }
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') issue11_
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') privacy::tests
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') display_matrix_tests::
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') plan_remote_restore_fills_missing_slots_and_respects_cap
+          Test-DisplayFallback rc-viewer @('--lib') issue11_
+
+      - name: Build remote-control.exe
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: cargo build --release --locked -p remote-control
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: target/release/remote-control.exe
+          if-no-files-found: error
+
+  android:
+    needs: [plan]
+    if: needs.plan.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Build librc_android.so
+        run: |
+          JNI=apps/rc-android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -P 29 -o "$JNI" build --profile android-dist --locked -p rc-android
+          find "$JNI/arm64-v8a" -type f ! -name librc_android.so -delete
+          ls -l "$JNI/arm64-v8a"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run Android unit tests
+        run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+
+      - name: Build remote-control.apk
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          RC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
+          gradle --no-daemon -p apps/rc-android :app:assembleRelease
+          rm -f "$RC_ANDROID_KEYSTORE_PATH"
+          # Without the keystore Gradle would quietly emit *-unsigned.apk; fail instead.
+          mkdir -p dist
+          cp apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk dist/remote-control.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-android-arm64
+          path: dist/remote-control.apk
+          if-no-files-found: error
+
+  macos:
+    needs: [plan]
+    if: needs.plan.outputs.build_macos == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build remote-control (macOS ${{ matrix.arch }})
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p remote-control
+
+      - name: Package Remote Control.app
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bash apps/remote-control/macos/make-app.sh \
+            "target/${{ matrix.target }}/release/remote-control" \
+            "target/macos-${{ matrix.arch }}"
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            "target/macos-${{ matrix.arch }}/Remote Control.app" \
+            "dist/remote-control-macos-${{ matrix.arch }}.zip"
+          ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-macos-${{ matrix.arch }}
+          path: dist/remote-control-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  linux:
+    needs: [plan]
+    if: needs.plan.outputs.build_linux == 'true'
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, base: '22.04', arch: amd64, flavor: headless }
+          - { runner: ubuntu-24.04, base: '24.04', arch: amd64, flavor: desktop }
+          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: headless }
+          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: desktop }
+    runs-on: '${{ matrix.runner }}'
+    container: 'ubuntu:${{ matrix.base }}'
+    defaults:
+      run:
+        shell: bash
+    env:
+      RC_BUILD_VERSION: '${{ needs.plan.outputs.version || ''0.0.0'' }}'
+      FLAVOR: '${{ matrix.flavor }}'
+      ARCH: '${{ matrix.arch }}'
+    steps:
+      - name: Install target release dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            binutils build-essential ca-certificates cmake curl dpkg-dev git pkg-config
+          if [[ $FLAVOR == desktop ]]; then
+            apt-get install -y --no-install-recommends \
+              libclang-dev libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev \
+              libxkbcommon-dev libx11-dev libwayland-dev libegl-dev libasound2-dev libvulkan-dev libpulse-dev
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build remote-control (Linux ${{ matrix.flavor }} ${{ matrix.arch }})
+        run: |
+          dpkg --validate-version "$RC_BUILD_VERSION"
+          args=()
+          if [[ $FLAVOR == headless ]]; then args+=(--no-default-features); fi
+          cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
+
+      - name: Validate and package the Linux artifact
+        run: |
+          strip --strip-all target/release/remote-control
+          bash .github/scripts/package-linux.sh target/release/remote-control "$FLAVOR" "$ARCH" "$RC_BUILD_VERSION" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 'remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}'
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, windows, android, macos, linux]
+    if: >-
+      always()
+      && needs.plan.outputs.tag != ''
+      && needs.plan.result == 'success'
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.android.result == 'success' || needs.android.result == 'skipped')
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && (needs.linux.result == 'success' || needs.linux.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_windows == 'true'
+        with:
+          name: remote-control-windows-x86_64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_android == 'true'
+        with:
+          name: remote-control-android-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-x86_64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-arm64
+          path: release-dist
+
+      - name: Generate and sign latest.json
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
+          INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
+          OUT_MANIFEST: release-dist/latest.json
+          GITHUB_REPO: ${{ github.repository }}
+          CNB_REPO: peteroooooooo/remote-control
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: node .github/scripts/publish-release.mjs --manifest
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          files: release-dist/*
+          body: ${{ needs.plan.outputs.build_macos == 'true' && '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。' || '' }}
+          generate_release_notes: true
+          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
+
+      - name: Sync release to CNB
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          OUT_MANIFEST: release-dist/latest.json
+          CNB_REPO: peteroooooooo/remote-control
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: node .github/scripts/publish-release.mjs --sync-cnb
