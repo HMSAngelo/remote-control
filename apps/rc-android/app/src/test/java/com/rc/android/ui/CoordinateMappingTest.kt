@@ -1,6 +1,7 @@
 package com.rc.android.ui
 
 import androidx.compose.ui.geometry.Offset
+import com.rc.android.model.VideoScaleMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
@@ -160,5 +161,33 @@ class CoordinateMappingTest {
         assertEquals(41, rect.drawH)
         assertEquals(490, rect.offX)
         assertEquals(295, rect.offY)
+    }
+
+    @Test
+    fun fillAndStretchScaleModesMapCoordinatesAccurately() {
+        val cw = 2560f
+        val ch = 1600f // 16:10 tablet
+        val sw = 1920
+        val sh = 1080 // 16:9 stream
+
+        // Fit: letterboxed vertically (2560 x 1440)
+        val fit = computeVideoRect(cw, ch, sw, sh, VideoScaleMode.Fit)!!
+        assertEquals(2560f, fit.first, 0.1f)
+        assertEquals(1440f, fit.second, 0.1f)
+
+        // Fill: fills height 1600, expands width to 2844.44 (no black bars!)
+        val fill = computeVideoRect(cw, ch, sw, sh, VideoScaleMode.Fill)!!
+        assertEquals(1600f * (16f / 9f), fill.first, 0.1f)
+        assertEquals(1600f, fill.second, 0.1f)
+        val p = Offset(600f, 400f)
+        val (nx, ny) = mapScreenToStream(p, cw, ch, sw, sh, 1f, 0f, 0f, scaleMode = VideoScaleMode.Fill)!!
+        val back = mapStreamToScreen(nx, ny, cw, ch, sw, sh, 1f, 0f, 0f, scaleMode = VideoScaleMode.Fill)!!
+        assertEquals(p.x, back.x, 0.05f)
+        assertEquals(p.y, back.y, 0.05f)
+
+        // Stretch: fills exact 2560 x 1600
+        val stretch = computeVideoRect(cw, ch, sw, sh, VideoScaleMode.Stretch)!!
+        assertEquals(2560f, stretch.first, 0.1f)
+        assertEquals(1600f, stretch.second, 0.1f)
     }
 }

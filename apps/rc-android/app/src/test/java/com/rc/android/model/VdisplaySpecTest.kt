@@ -1,5 +1,6 @@
 package com.rc.android.model
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,5 +20,18 @@ class VdisplaySpecTest {
         assertTrue(vdisplaySpecValid(720, 1280, 60))
         assertTrue(vdisplaySpecValid(1080, 2400, 120))
         assertTrue(vdisplaySpecValid(3840, 2160, 240))
+    }
+
+    @Test fun normalizePhoneDisplaySpecPreservesAspectRatioAcrossTabletsAndPhones() {
+        // 16:10 tablet
+        assertEquals(PhoneDisplaySpec(2560, 1600, 120), normalizePhoneDisplaySpec(2560, 1600, 120))
+        // 3:2 tablet (Xiaomi Pad 6S Pro)
+        assertEquals(PhoneDisplaySpec(3048, 2032, 144), normalizePhoneDisplaySpec(3048, 2032, 144))
+        // 20:9 phone (passed in portrait)
+        assertEquals(PhoneDisplaySpec(2400, 1080, 120), normalizePhoneDisplaySpec(1080, 2400, 120))
+        // Oversized 16:10 display scales proportionally instead of distorting to 16:9
+        assertEquals(PhoneDisplaySpec(3456, 2160, 120), normalizePhoneDisplaySpec(3840, 2400, 120))
+        // 5K 16:9 scales down to 4K
+        assertEquals(PhoneDisplaySpec(3840, 2160, 240), normalizePhoneDisplaySpec(5120, 2880, 300))
     }
 }

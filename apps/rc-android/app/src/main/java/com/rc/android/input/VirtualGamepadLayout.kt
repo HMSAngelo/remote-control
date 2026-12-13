@@ -216,11 +216,37 @@ data class VirtualGamepadLayoutConfig(
             ),
         )
 
-        fun defaultFor(compact: Boolean): VirtualGamepadLayoutConfig =
-            if (compact) defaultPortrait() else defaultLandscape()
+        /** Ergonomic thumb-arc layout for wide Android tablets (keeps sticks/buttons within thumb reach of edges). */
+        fun defaultTabletLandscape(): VirtualGamepadLayoutConfig = VirtualGamepadLayoutConfig(
+            alpha = DEFAULT_ALPHA,
+            haptic = true,
+            hapticStrength = DEFAULT_HAPTIC_STRENGTH,
+            rumbleStrength = DEFAULT_RUMBLE_STRENGTH,
+            hapticStyle = HapticStyle.CRISP,
+            stickEdgeHaptic = true,
+            lockTouch = false,
+            pureGamepadMode = false,
+            controls = mapOf(
+                GamepadControlId.LEFT_SHOULDERS to ControlPlacement(0.09f, 0.24f, 1.12f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.RIGHT_SHOULDERS to ControlPlacement(0.91f, 0.24f, 1.12f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.LEFT_STICK to ControlPlacement(0.09f, 0.70f, 1.15f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.DPAD to ControlPlacement(0.20f, 0.80f, 1.08f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.RIGHT_STICK to ControlPlacement(0.80f, 0.80f, 1.08f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.ABXY to ControlPlacement(0.91f, 0.70f, 1.15f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.MENU_KEYS to ControlPlacement(0.50f, 0.92f, 1.08f, true, HapticStyle.SOFT, 0.50f),
+                GamepadControlId.L3 to ControlPlacement(0.07f, 0.46f, 1.05f, false, HapticStyle.HEAVY, 0.80f),
+                GamepadControlId.R3 to ControlPlacement(0.93f, 0.46f, 1.05f, false, HapticStyle.HEAVY, 0.80f),
+            ),
+        )
 
-        fun fromJson(raw: String?, compact: Boolean): VirtualGamepadLayoutConfig {
-            val base = defaultFor(compact)
+        fun defaultFor(compact: Boolean, tablet: Boolean = false): VirtualGamepadLayoutConfig = when {
+            compact -> defaultPortrait()
+            tablet -> defaultTabletLandscape()
+            else -> defaultLandscape()
+        }
+
+        fun fromJson(raw: String?, compact: Boolean, tablet: Boolean = false): VirtualGamepadLayoutConfig {
+            val base = defaultFor(compact, tablet)
             if (raw.isNullOrBlank()) return base
             var alpha = base.alpha
             var haptic = base.haptic
@@ -287,12 +313,17 @@ object VirtualGamepadLayoutStore {
     private const val PREFS_NAME = "rc_virtual_gamepad_layout"
     private const val KEY_PORTRAIT = "layout_portrait_v1"
     private const val KEY_LANDSCAPE = "layout_landscape_v1"
+    private const val KEY_TABLET_LANDSCAPE = "layout_tablet_landscape_v1"
     private const val KEY_RUMBLE_STRENGTH = "rumble_strength_v1"
 
-    fun load(context: Context, compact: Boolean): VirtualGamepadLayoutConfig {
+    fun load(context: Context, compact: Boolean, tablet: Boolean = false): VirtualGamepadLayoutConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val key = if (compact) KEY_PORTRAIT else KEY_LANDSCAPE
-        val parsed = VirtualGamepadLayoutConfig.fromJson(prefs.getString(key, null), compact)
+        val key = when {
+            compact -> KEY_PORTRAIT
+            tablet -> KEY_TABLET_LANDSCAPE
+            else -> KEY_LANDSCAPE
+        }
+        val parsed = VirtualGamepadLayoutConfig.fromJson(prefs.getString(key, null), compact, tablet)
         val sharedRumble = if (prefs.contains(KEY_RUMBLE_STRENGTH)) {
             prefs.getFloat(KEY_RUMBLE_STRENGTH, parsed.rumbleStrength).coerceIn(0f, 1f)
         } else {
@@ -302,9 +333,13 @@ object VirtualGamepadLayoutStore {
         return parsed.copy(rumbleStrength = sharedRumble)
     }
 
-    fun save(context: Context, compact: Boolean, config: VirtualGamepadLayoutConfig) {
+    fun save(context: Context, compact: Boolean, config: VirtualGamepadLayoutConfig, tablet: Boolean = false) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val key = if (compact) KEY_PORTRAIT else KEY_LANDSCAPE
+        val key = when {
+            compact -> KEY_PORTRAIT
+            tablet -> KEY_TABLET_LANDSCAPE
+            else -> KEY_LANDSCAPE
+        }
         VirtualGamepadHaptics.setRumbleStrength(config.rumbleStrength)
         prefs.edit()
             .putString(key, config.toJson())

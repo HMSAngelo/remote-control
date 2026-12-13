@@ -4,6 +4,7 @@ import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VideoScaleMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -48,6 +49,7 @@ class UserPrefsMemoryTest {
                 mbpsPreset = 5,
                 yuv444 = true,
                 relayOnly = true,
+                scaleMode = VideoScaleMode.Fill,
                 showStatsHud = true,
             ),
         )
@@ -57,6 +59,7 @@ class UserPrefsMemoryTest {
         // Global preferences survive disconnect / reconnect
         assertEquals(TouchMode.Direct, cleared.touchMode)
         assertEquals(FullscreenOrientation.Landscape, cleared.fullscreenOrientation)
+        assertEquals(VideoScaleMode.Fill, cleared.quality.scaleMode)
         assertTrue(cleared.quality.showStatsHud)
 
         // Per-host quality overrides clear until next device loads its own

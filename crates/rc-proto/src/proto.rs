@@ -118,6 +118,9 @@ pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 /// The host is a Mac (see `Streaming::host_mac`).
 pub const INFO_HOST_MAC: u8 = 32;
+/// Host accepts `T_GAMEPAD` QUIC unreliable datagrams and `Msg::GamepadStateSeq` (tag 96)
+/// for zero-HOL-blocking, sequence-ordered gamepad delivery.
+pub const INFO_GAMEPAD_DGRAM_SUPPORTED: u8 = 64;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -239,6 +242,8 @@ pub struct Streaming {
     /// also show the Mac controls (keyboard, shortcuts) instead of the Windows
     /// ones. Older viewers ignore it.
     pub host_mac: bool,
+    /// Host supports low-latency `T_GAMEPAD` datagrams + sequenced reliable backups.
+    pub gamepad_dgram_supported: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -668,6 +673,8 @@ pub enum Msg {
     SetLockOnDisconnect { on: bool },
     /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
     GamepadState(GamepadState),
+    /// Viewer -> host: sequenced reliable gamepad state backup paired with `T_GAMEPAD` datagrams.
+    GamepadStateSeq { seq: u32, state: GamepadState },
     /// Host -> viewer: dual-motor vibration feedback (`0..=255`).
     GamepadRumble { slot: u8, large_motor: u8, small_motor: u8 },
     /// Viewer -> host: silently install the ViGEmBus virtual gamepad driver.
@@ -754,6 +761,39 @@ pub struct GamepadState {
     pub rx: i16,
     /// Right stick Y `-32768..=32767` (up positive, matching XInput).
     pub ry: i16,
+}
+
+impl GamepadState {
+    /// Serializes into the canonical 14-byte big-endian wire payload shared by
+    /// `Msg::GamepadState`, `Msg::GamepadStateSeq`, and `T_GAMEPAD` datagrams.
+    pub fn to_bytes(&self) -> [u8; 14] {
+        let mut out = [0u8; 14];
+        out[0] = self.slot.min((MAX_GAMEPAD_SLOTS - 1) as u8);
+        out[1] = self.active_mask & 0x0F;
+        out[2..4].copy_from_slice(&self.buttons.to_be_bytes());
+        out[4] = self.lt;
+        out[5] = self.rt;
+        out[6..8].copy_from_slice(&(self.lx as u16).to_be_bytes());
+        out[8..10].copy_from_slice(&(self.ly as u16).to_be_bytes());
+        out[10..12].copy_from_slice(&(self.rx as u16).to_be_bytes());
+        out[12..14].copy_from_slice(&(self.ry as u16).to_be_bytes());
+        out
+    }
+
+    /// Parses the canonical 14-byte big-endian wire payload.
+    pub fn from_bytes(b: &[u8; 14]) -> Self {
+        Self {
+            slot: b[0].min((MAX_GAMEPAD_SLOTS - 1) as u8),
+            active_mask: b[1] & 0x0F,
+            buttons: u16::from_be_bytes([b[2], b[3]]),
+            lt: b[4],
+            rt: b[5],
+            lx: u16::from_be_bytes([b[6], b[7]]) as i16,
+            ly: u16::from_be_bytes([b[8], b[9]]) as i16,
+            rx: u16::from_be_bytes([b[10], b[11]]) as i16,
+            ry: u16::from_be_bytes([b[12], b[13]]) as i16,
+        }
+    }
 }
 
 struct W<'a>(&'a mut Vec<u8>);
@@ -1026,6 +1066,7 @@ impl Msg {
             Msg::PrivatePopout { .. } => 88,
             Msg::SetLockOnDisconnect { .. } => 87,
             Msg::GamepadState(_) => 90,
+            Msg::GamepadStateSeq { .. } => 96,
             Msg::GamepadRumble { .. } => 91,
             Msg::GamepadDriverInstall => 92,
             Msg::GamepadDriverStatus { .. } => 93,
@@ -1132,7 +1173,8 @@ impl Msg {
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
+                let gp_dgram = if s.gamepad_dgram_supported { INFO_GAMEPAD_DGRAM_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | gp_dgram);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1288,15 +1330,10 @@ impl Msg {
                 w.u8(*on as u8);
             }
             Msg::GamepadState(g) => {
-                w.u8(g.slot.min((MAX_GAMEPAD_SLOTS - 1) as u8))
-                    .u8(g.active_mask & 0x0F)
-                    .u16(g.buttons)
-                    .u8(g.lt)
-                    .u8(g.rt)
-                    .u16(g.lx as u16)
-                    .u16(g.ly as u16)
-                    .u16(g.rx as u16)
-                    .u16(g.ry as u16);
+                w.0.extend_from_slice(&g.to_bytes());
+            }
+            Msg::GamepadStateSeq { seq, state } => {
+                w.u32(*seq).0.extend_from_slice(&state.to_bytes());
             }
             Msg::GamepadRumble { slot, large_motor, small_motor } => {
                 w.u8((*slot).min((MAX_GAMEPAD_SLOTS - 1) as u8))
@@ -1367,6 +1404,7 @@ impl Msg {
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
+                    gamepad_dgram_supported: f & INFO_GAMEPAD_DGRAM_SUPPORTED != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1536,17 +1574,11 @@ impl Msg {
             }
             87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
             88 => Msg::PrivatePopout { grant: r.str()?, primary: r.str()? },
-            90 => Msg::GamepadState(GamepadState {
-                slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
-                active_mask: r.u8()? & 0x0F,
-                buttons: r.u16()?,
-                lt: r.u8()?,
-                rt: r.u8()?,
-                lx: r.u16()? as i16,
-                ly: r.u16()? as i16,
-                rx: r.u16()? as i16,
-                ry: r.u16()? as i16,
-            }),
+            90 => Msg::GamepadState(GamepadState::from_bytes(&r.take::<14>()?)),
+            96 => Msg::GamepadStateSeq {
+                seq: r.u32()?,
+                state: GamepadState::from_bytes(&r.take::<14>()?),
+            },
             91 => Msg::GamepadRumble {
                 slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
                 large_motor: r.u8()?,
@@ -1645,9 +1677,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, gamepad_dgram_supported: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, gamepad_dgram_supported: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1772,6 +1804,20 @@ mod tests {
                 ry: -5678,
             }),
             Msg::GamepadState(GamepadState::default()),
+            Msg::GamepadStateSeq {
+                seq: 42_001,
+                state: GamepadState {
+                    slot: 1,
+                    active_mask: 0b0011,
+                    buttons: GP_A | GP_X | GP_RB,
+                    lt: 64,
+                    rt: 255,
+                    lx: -16384,
+                    ly: 32767,
+                    rx: 8192,
+                    ry: -32768,
+                },
+            },
             Msg::GamepadRumble { slot: 0, large_motor: 200, small_motor: 64 },
             Msg::GamepadDriverInstall,
             Msg::GamepadDriverStatus { status: GDRIVER_INSTALLED, error: String::new() },
@@ -1799,6 +1845,7 @@ mod tests {
                 private_primary_switch: false,
                 multi_touch_supported: false,
                 host_mac,
+                gamepad_dgram_supported: false,
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -1841,7 +1888,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();

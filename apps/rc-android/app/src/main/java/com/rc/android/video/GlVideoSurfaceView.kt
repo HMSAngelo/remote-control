@@ -17,6 +17,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
+import com.rc.android.model.VideoScaleMode
 import com.rc.android.ui.HubStageFit
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -40,6 +41,7 @@ internal class GlVideoRenderer(
 ) {
     @Volatile private var streamWidth: Int = 1920
     @Volatile private var streamHeight: Int = 1080
+    @Volatile private var scaleMode: VideoScaleMode = VideoScaleMode.Fit
     @Volatile private var zoomScale: Float = 1f
     @Volatile private var panX: Float = 0f
     @Volatile private var panY: Float = 0f
@@ -62,6 +64,7 @@ internal class GlVideoRenderer(
     fun updateRenderParams(
         streamW: Int,
         streamH: Int,
+        scaleMode: VideoScaleMode = VideoScaleMode.Fit,
         zoom: Float,
         px: Float,
         py: Float,
@@ -91,6 +94,7 @@ internal class GlVideoRenderer(
         val sampleChanged = sampleColorEnabled != sampleColor
         val visualChanged = sizeChanged ||
             switchChanged ||
+            this.scaleMode != scaleMode ||
             zoomScale != newZoom ||
             panX != px ||
             panY != py ||
@@ -104,6 +108,7 @@ internal class GlVideoRenderer(
             bgB != newBgB
         streamWidth = newW
         streamHeight = newH
+        this.scaleMode = scaleMode
         zoomScale = newZoom
         panX = px
         panY = py
@@ -605,12 +610,25 @@ internal class GlVideoRenderer(
                 val viewAspect = cw / ch
                 val baseW: Float
                 val baseH: Float
-                if (viewAspect > streamAspect) {
-                    baseH = ch
-                    baseW = ch * streamAspect
-                } else {
-                    baseW = cw
-                    baseH = cw / streamAspect
+                when (scaleMode) {
+                    VideoScaleMode.Fit -> if (viewAspect > streamAspect) {
+                        baseH = ch
+                        baseW = ch * streamAspect
+                    } else {
+                        baseW = cw
+                        baseH = cw / streamAspect
+                    }
+                    VideoScaleMode.Fill -> if (viewAspect > streamAspect) {
+                        baseW = cw
+                        baseH = cw / streamAspect
+                    } else {
+                        baseH = ch
+                        baseW = ch * streamAspect
+                    }
+                    VideoScaleMode.Stretch -> {
+                        baseW = cw
+                        baseH = ch
+                    }
                 }
                 val z = zoomScale
                 scaledW = baseW * z
@@ -1540,6 +1558,7 @@ class GlVideoSurfaceView(
     fun updateRenderParams(
         streamW: Int,
         streamH: Int,
+        scaleMode: VideoScaleMode = VideoScaleMode.Fit,
         zoom: Float,
         px: Float,
         py: Float,
@@ -1553,6 +1572,7 @@ class GlVideoSurfaceView(
         renderer.updateRenderParams(
             streamW = streamW,
             streamH = streamH,
+            scaleMode = scaleMode,
             zoom = zoom,
             px = px,
             py = py,

@@ -675,6 +675,7 @@ fn stream(
             private_primary_switch: false,
             multi_touch_supported: false,
             host_mac: true,
+            gamepad_dgram_supported: false,
         },
     };
     let _ = info.send(info_msg(&enc));

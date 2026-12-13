@@ -1882,7 +1882,7 @@ impl Engine {
 
     pub fn send_gamepad_state(&self, state: GamepadState) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send_input(Msg::GamepadState(state));
+            s.send_gamepad(state);
         }
     }
 

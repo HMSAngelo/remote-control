@@ -353,6 +353,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
         match before {
             Some(wp) => {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
+                crate::theme::system_corners(hwnd);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
                 log!("full screen off");
@@ -364,6 +365,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                 let r = mi.rcMonitor;
                 *PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = Some(wp);
+                crate::theme::square_corners(hwnd);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPos(
                     hwnd,
@@ -372,7 +374,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                     r.top,
                     r.right - r.left,
                     r.bottom - r.top,
-                    SWP_FRAMECHANGED,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
                 if GetForegroundWindow() == hwnd {
                     let pic = picture();
@@ -381,11 +383,13 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                     }
                     install_hook();
                 }
-                log!("full screen on");
+                log!("full screen on ({}x{} at {},{})", r.right - r.left, r.bottom - r.top, r.left, r.top);
             }
         }
     }
     place_picture(hwnd);
+    super::wake_render();
+    crate::hud::follow();
     crate::toolbar::refresh();
 }
 

@@ -19,7 +19,7 @@ use crate::{
     audio,
     i18n::tr,
     proto::{AudioCfg, MonitorDesc, WindowDesc},
-    quality::{self, Res},
+    quality::{self, Res, ScaleMode},
     theme,
     window,
 };
@@ -311,7 +311,7 @@ pub fn caption_bg() -> u32 {
     pal_window().bar_bg
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Good,
     Fair,
@@ -346,6 +346,7 @@ pub(super) enum Chip {
     Res(Res),
     Fps(u8),
     Mbps(u16),
+    Scale(ScaleMode),
     Sharp(bool),
     RelayOnly(bool),
     AudioEnabled(bool),
@@ -359,6 +360,7 @@ impl Chip {
             Chip::Res(r) => q.res == r,
             Chip::Fps(f) => q.fps == f,
             Chip::Mbps(m) => q.mbps == m,
+            Chip::Scale(s) => q.scale_mode == s,
             Chip::Sharp(s) => q.sharp == s,
             Chip::RelayOnly(r) => q.relay_only == r,
             Chip::AudioEnabled(e) => a.enabled == e,
@@ -372,6 +374,7 @@ impl Chip {
             Chip::Res(r) => quality::choose(|c| c.res = r),
             Chip::Fps(f) => quality::choose(|c| c.fps = f),
             Chip::Mbps(m) => quality::choose(|c| c.mbps = m),
+            Chip::Scale(s) => quality::choose(|c| c.scale_mode = s),
             Chip::Sharp(s) => quality::choose(|c| c.sharp = s),
             Chip::RelayOnly(r) => quality::choose(|c| c.relay_only = r),
             Chip::AudioEnabled(e) => audio::config::choose(|c| c.enabled = e),
@@ -390,6 +393,8 @@ pub(super) enum MonAction {
     Detach(String, String, bool),
     CloseVirtual(String),
     PullWindow(u64),
+    /// Immediately create a virtual display matching the controller's screen resolution/aspect/Hz.
+    CreateFollowDirect,
     OpenCreate,
     BackToList,
     SetPreset(MonPreset),
@@ -405,6 +410,7 @@ pub(super) enum MonAction {
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
     ToggleRememberVdisplays,
+    ToggleHud,
     MoreGameMouse,
     MoreSendSas,
     MoreTerminal,
@@ -490,6 +496,7 @@ pub(super) struct Look {
     pub(super) no_display: bool,
     pub(super) audio_enabled: bool,
     pub(super) audio_mute_host: bool,
+    pub(super) hud_enabled: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
 }
@@ -532,6 +539,7 @@ pub(super) fn look() -> Look {
         no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
+        hud_enabled: crate::hud::enabled(),
         host_mac: quality::host_mac(),
     }
 }

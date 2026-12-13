@@ -29,6 +29,12 @@ pub const T_RESEND: u8 = 0x17;
 pub const T_SHARD_RESENT: u8 = 0x18;
 /// Opus audio datagram carrying primary + 1–2 historical redundant copies (RED).
 pub const T_AUDIO_RED: u8 = 0x19;
+/// Low-latency unreliable gamepad state datagram (viewer -> host):
+/// `T_GAMEPAD (1) + seq: u32 BE (4) + GamepadState payload (14) = 19 bytes`.
+pub const T_GAMEPAD: u8 = 0x1A;
+
+/// Wire length of a `T_GAMEPAD` datagram.
+pub const GAMEPAD_DGRAM_LEN: usize = 1 + 4 + 14;
 
 /// Most shard indexes one resend request names.
 pub const RESEND_MAX: usize = 256;
@@ -249,6 +255,32 @@ impl ProbeResult {
     }
 }
 
+/// Low-latency viewer -> host gamepad state datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GamepadDatagram {
+    pub seq: u32,
+    pub payload: [u8; 14],
+}
+
+impl GamepadDatagram {
+    pub fn encode(&self) -> [u8; GAMEPAD_DGRAM_LEN] {
+        let mut out = [0u8; GAMEPAD_DGRAM_LEN];
+        out[0] = T_GAMEPAD;
+        out[1..5].copy_from_slice(&self.seq.to_be_bytes());
+        out[5..19].copy_from_slice(&self.payload);
+        out
+    }
+
+    pub fn parse(b: &[u8]) -> Option<GamepadDatagram> {
+        if b.len() < GAMEPAD_DGRAM_LEN || b[0] != T_GAMEPAD {
+            return None;
+        }
+        let seq = u32::from_be_bytes(b[1..5].try_into().ok()?);
+        let payload: [u8; 14] = b[5..19].try_into().ok()?;
+        Some(GamepadDatagram { seq, payload })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +318,12 @@ mod tests {
         let r = Report { shards_expected: 100, shards_received: 90, frames_ok: 2, frames_recovered: 1, frames_failed: 0, max_run: 4 };
         assert_eq!(Report::parse(&r.encode()), Some(r));
         assert!((r.shard_loss() - 0.1).abs() < 1e-9);
+
+        let gp = GamepadDatagram { seq: 0x0102_0304, payload: [0, 1, 0x10, 0x00, 128, 255, 1, 2, 3, 4, 5, 6, 7, 8] };
+        let enc = gp.encode();
+        assert_eq!(enc.len(), GAMEPAD_DGRAM_LEN);
+        assert_eq!(GamepadDatagram::parse(&enc), Some(gp));
+        assert!(GamepadDatagram::parse(&enc[..GAMEPAD_DGRAM_LEN - 1]).is_none());
     }
 
     #[test]

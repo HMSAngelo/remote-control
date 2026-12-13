@@ -117,6 +117,11 @@ class MainActivity : ComponentActivity() {
                 android.graphics.Color.TRANSPARENT,
             ),
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
         vm.ensureInitialized(this)
         // The "正在控制 X" notification (its 断开 button) needs this on Android 13+.
         vm.askNotificationPermission = {
@@ -436,7 +441,11 @@ class MainActivity : ComponentActivity() {
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
-                                    onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
+                                    onOpenCreateVirtualDisplay = {
+                                        val (w, h) = currentScreenPixels()
+                                        vm.refreshPhoneDisplaySpec(w, h, currentScreenHz())
+                                        vm.openCreateVirtualDisplay(forNoDisplay = false)
+                                    },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onReconnect = {
@@ -477,7 +486,15 @@ class MainActivity : ComponentActivity() {
                                     onSetAudioLossless = { vm.setAudioLossless(it) },
                                     onSetAudioChannels = { vm.setAudioChannels(it) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
-                                    onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
+                                    onCreateFollowVirtualDisplay = {
+                                        val (w, h) = currentScreenPixels()
+                                        vm.createFollowVirtualDisplay(w, h, currentScreenHz())
+                                    },
+                                    onOpenCreateVirtualDisplay = {
+                                        val (w, h) = currentScreenPixels()
+                                        vm.refreshPhoneDisplaySpec(w, h, currentScreenHz())
+                                        vm.openCreateVirtualDisplay(forNoDisplay = false)
+                                    },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onSetMonitorDpi = vm::setMonitorDpi,
                                     onToggleRememberMonitorDpi = vm::toggleRememberMonitorDpi,

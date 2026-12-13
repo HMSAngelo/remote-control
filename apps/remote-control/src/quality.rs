@@ -13,7 +13,14 @@
 //! frame rate is that screen's refresh rate (at most `AUTO_FPS_MAX`); the
 //! host sends no more frames than its own screen shows.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(windows)]
@@ -47,6 +54,61 @@ pub enum Res {
     Short(u16),
 }
 
+/// How the remote picture fills the viewer window/screen when aspect ratios differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScaleMode {
+    /// Preserve aspect ratio completely inside the window (letterbox/pillarbox).
+    #[default]
+    Fit,
+    /// Preserve aspect ratio while covering 100% of the window (crop excess edges).
+    Fill,
+    /// Stretch to fill 100% of the window with no black bars and no cropping.
+    Stretch,
+}
+
+impl ScaleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleMode::Fit => crate::i18n::tr("适应", "Fit"),
+            ScaleMode::Fill => crate::i18n::tr("铺满", "Fill"),
+            ScaleMode::Stretch => crate::i18n::tr("拉伸", "Stretch"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScaleMode::Fit => "fit",
+            ScaleMode::Fill => "fill",
+            ScaleMode::Stretch => "stretch",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "fit" => Some(ScaleMode::Fit),
+            "fill" => Some(ScaleMode::Fill),
+            "stretch" => Some(ScaleMode::Stretch),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            ScaleMode::Fit => 0,
+            ScaleMode::Fill => 1,
+            ScaleMode::Stretch => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ScaleMode::Fill,
+            2 => ScaleMode::Stretch,
+            _ => ScaleMode::Fit,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub res: Res,
@@ -58,11 +120,20 @@ pub struct Choice {
     pub sharp: bool,
     /// 线路 只走中转: no direct path, only self-hosted relays.
     pub relay_only: bool,
+    /// Viewer-local picture scaling mode (Fit / Fill / Stretch).
+    pub scale_mode: ScaleMode,
 }
 
 impl Default for Choice {
     fn default() -> Self {
-        Choice { res: Res::Auto, fps: 0, mbps: 0, sharp: false, relay_only: false }
+        Choice {
+            res: Res::Auto,
+            fps: 0,
+            mbps: 0,
+            sharp: false,
+            relay_only: false,
+            scale_mode: ScaleMode::Fit,
+        }
     }
 }
 
@@ -83,6 +154,7 @@ impl Res {
 pub const RESOLUTIONS: [Res; 5] = [Res::Auto, Res::Native, Res::Short(1440), Res::Short(1080), Res::Short(720)];
 pub const FRAME_RATES: [u8; 6] = [0, 30, 60, 120, 144, 240];
 pub const BITRATES: [u16; 7] = [0, 10, 20, 40, 80, 120, 150];
+pub const SCALE_MODES: [ScaleMode; 3] = [ScaleMode::Fit, ScaleMode::Fill, ScaleMode::Stretch];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
 const AUTO_FPS_MAX: u8 = 240;
@@ -113,6 +185,12 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Lock-free mirror of the active viewer `ScaleMode` for the render and input hot paths.
+static SCALE_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn scale_mode() -> ScaleMode {
+    ScaleMode::from_u8(SCALE_MODE.load(Ordering::Acquire))
+}
 
 impl Choice {
     /// The frame rate to ask for on `screen`.
@@ -148,15 +226,27 @@ impl Choice {
             Res::Native => "native".to_string(),
             Res::Short(s) => s.to_string(),
         };
-        format!("{device}\t{res}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8)
+        if self.scale_mode == ScaleMode::Fit {
+            format!("{device}\t{res}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8)
+        } else {
+            format!(
+                "{device}\t{res}\t{}\t{}\t{}\t{}\t{}",
+                self.fps,
+                self.mbps,
+                self.sharp as u8,
+                self.relay_only as u8,
+                self.scale_mode.as_str()
+            )
+        }
     }
 
     fn parse(line: &str) -> Option<(&str, Choice)> {
         let f: Vec<&str> = line.trim_end().split('\t').collect();
-        let (device, res, fps, mbps, sharp, relay_only) = match f[..] {
-            [d, r, f, m] => (d, r, f, m, "0", "0"),
-            [d, r, f, m, s] => (d, r, f, m, s, "0"),
-            [d, r, f, m, s, o] => (d, r, f, m, s, o),
+        let (device, res, fps, mbps, sharp, relay_only, scale) = match f[..] {
+            [d, r, f, m] => (d, r, f, m, "0", "0", "fit"),
+            [d, r, f, m, s] => (d, r, f, m, s, "0", "fit"),
+            [d, r, f, m, s, o] => (d, r, f, m, s, o, "fit"),
+            [d, r, f, m, s, o, sc] => (d, r, f, m, s, o, sc),
             _ => return None,
         };
         let res = match res {
@@ -171,7 +261,14 @@ impl Choice {
         };
         Some((
             device,
-            Choice { res, fps: fps.parse().ok()?, mbps: mbps.parse().ok()?, sharp: flag(sharp)?, relay_only: flag(relay_only)? },
+            Choice {
+                res,
+                fps: fps.parse().ok()?,
+                mbps: mbps.parse().ok()?,
+                sharp: flag(sharp)?,
+                relay_only: flag(relay_only)?,
+                scale_mode: ScaleMode::parse(scale)?,
+            },
         ))
     }
 }
@@ -212,9 +309,16 @@ fn screen_of(m: HMONITOR) -> Screen {
         return Screen { size: (0, 0), hz: 0, dpi_percent: 100 };
     }
     let r = mi.monitorInfo.rcMonitor;
-    let size = ((r.right - r.left).clamp(0, 65535) as u16, (r.bottom - r.top).clamp(0, 65535) as u16);
+    let mon_size = ((r.right - r.left).clamp(0, 65535) as u16, (r.bottom - r.top).clamp(0, 65535) as u16);
     let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
     let ok = unsafe { EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    // Prefer DEVMODEW physical pixels when valid so DPI transitions never distort
+    // the reported physical resolution or aspect ratio.
+    let size = if ok && dm.dmPelsWidth >= 320 && dm.dmPelsHeight >= 240 {
+        (dm.dmPelsWidth.min(65535) as u16, dm.dmPelsHeight.min(65535) as u16)
+    } else {
+        mon_size
+    };
     let (mut dx, mut dy) = (96u32, 96u32);
     let dpi_percent = if unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 {
         ((dx * 100 + 48) / 96).clamp(100, 300) as u16
@@ -247,6 +351,7 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
         choice.mbps = m.clamp(1.0, 1000.0).round() as u16;
     }
     let screen = screen_at_pointer();
+    SCALE_MODE.store(choice.scale_mode.to_u8(), Ordering::Release);
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
     *STATE.lock().unwrap() =
         Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
@@ -313,24 +418,63 @@ pub fn screen() -> Screen {
     STATE.lock().unwrap().as_ref().map_or(Screen { size: (0, 0), hz: 0, dpi_percent: 100 }, |s| s.screen)
 }
 
-/// "Follow controller" virtual display spec matching the monitor holding the viewer window
-/// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
-pub fn follow_vdisplay_spec() -> VdisplaySpec {
-    let s = screen();
-    let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
-    if w >= h {
-        w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
-        h = (h.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-    } else {
-        w = (w.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-        h = (h.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
+/// Scales `(raw_w, raw_h)` into SudoVDA's accepted bounds (`1280..=3840` long
+/// side, `720..=2160` short side, even pixels) while strictly preserving the
+/// original aspect ratio instead of clamping axes independently.
+pub fn fit_vdisplay_dimensions(raw_w: u16, raw_h: u16) -> (u16, u16) {
+    if raw_w < 320 || raw_h < 240 {
+        return (crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT);
     }
+    let portrait = raw_h > raw_w;
+    let long0 = raw_w.max(raw_h) as f64;
+    let short0 = raw_w.min(raw_h) as f64;
+    let max_l = crate::vdisplay::MAX_LONG_SIDE as f64;
+    let max_s = crate::vdisplay::MAX_SHORT_SIDE as f64;
+    let min_l = crate::vdisplay::MIN_LONG_SIDE as f64;
+    let min_s = crate::vdisplay::MIN_SHORT_SIDE as f64;
+    let scale = if long0 > max_l || short0 > max_s {
+        (max_l / long0).min(max_s / short0)
+    } else if long0 < min_l || short0 < min_s {
+        let up = (min_l / long0).max(min_s / short0);
+        up.min((max_l / long0).min(max_s / short0))
+    } else {
+        1.0
+    };
+    let long = ((long0 * scale).round() as u16)
+        .clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)
+        & !1;
+    let short = ((short0 * scale).round() as u16)
+        .clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)
+        & !1;
+    if portrait { (short, long) } else { (long, short) }
+}
+
+pub fn follow_vdisplay_spec_for_screen(s: Screen) -> VdisplaySpec {
+    let (w, h) = fit_vdisplay_dimensions(s.size.0, s.size.1);
     let hz = if s.hz >= crate::vdisplay::MIN_HZ {
         s.hz.clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ)
     } else {
         60
     };
     VdisplaySpec { width: w, height: h, hz, dpi_percent: s.dpi_percent.clamp(100, 300) }
+}
+
+/// "Follow controller" virtual display spec matching the monitor holding the viewer window
+/// (exact resolution & aspect ratio whenever within 1280..=3840 × 720..=2160, otherwise
+/// proportionally scaled to preserve aspect ratio).
+pub fn follow_vdisplay_spec() -> VdisplaySpec {
+    let s = screen();
+    if s.size.0 >= 320 && s.size.1 >= 240 {
+        follow_vdisplay_spec_for_screen(s)
+    } else {
+        follow_vdisplay_spec_for_screen(screen_at_pointer())
+    }
+}
+
+/// Virtual display spec matching the local monitor currently under the pointer
+/// (used by Lobby Settings when no viewer session is active).
+pub fn local_vdisplay_spec() -> VdisplaySpec {
+    follow_vdisplay_spec_for_screen(screen_at_pointer())
 }
 
 /// Per-host virtual display preferences saved on the Windows controller.
@@ -594,18 +738,30 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
     if s.choice == before {
         return;
     }
+    let scale_changed = s.choice.scale_mode != before.scale_mode;
+    if scale_changed {
+        SCALE_MODE.store(s.choice.scale_mode.to_u8(), Ordering::Release);
+    }
     log!("picture: {:?}", s.choice);
     if s.save
         && let Err(e) = store(&s.device, &s.choice)
     {
         log!("picture choice not saved: {e}");
     }
+    let stream_changed = s.choice.res != before.res
+        || s.choice.fps != before.fps
+        || s.choice.mbps != before.mbps
+        || s.choice.sharp != before.sharp;
     if s.choice.relay_only != before.relay_only {
         if let Some(l) = &s.line {
             let _ = l.send(s.choice.relay_only);
         }
-    } else {
+    } else if stream_changed {
         send(s);
+    }
+    drop(g);
+    if scale_changed {
+        crate::window::wake_render();
     }
 }
 
@@ -698,7 +854,11 @@ fn stamp() -> Option<std::time::SystemTime> {
 /// The file's picture is not this window's: one of the four settings the
 /// windows share differs. 线路 is not one of them: a window keeps its route.
 fn takes(now: &Choice, file: &Choice) -> bool {
-    now.res != file.res || now.fps != file.fps || now.mbps != file.mbps || now.sharp != file.sharp
+    now.res != file.res
+        || now.fps != file.fps
+        || now.mbps != file.mbps
+        || now.sharp != file.sharp
+        || now.scale_mode != file.scale_mode
 }
 
 /// Take the file's picture and ask the host for it. A device without a line is
@@ -714,12 +874,27 @@ fn reload(device: &str) -> bool {
     if !takes(&s.choice, &want) {
         return false;
     }
+    let stream_changed = s.choice.res != want.res
+        || s.choice.fps != want.fps
+        || s.choice.mbps != want.mbps
+        || s.choice.sharp != want.sharp;
+    let scale_changed = s.choice.scale_mode != want.scale_mode;
     s.choice.res = want.res;
     s.choice.fps = want.fps;
     s.choice.mbps = want.mbps;
     s.choice.sharp = want.sharp;
+    s.choice.scale_mode = want.scale_mode;
+    if scale_changed {
+        SCALE_MODE.store(want.scale_mode.to_u8(), Ordering::Release);
+    }
     log!("picture: the same as the other windows: {:?}", s.choice);
-    send(s);
+    if stream_changed {
+        send(s);
+    }
+    drop(g);
+    if scale_changed {
+        crate::window::wake_render();
+    }
     true
 }
 
@@ -811,9 +986,9 @@ mod tests {
     fn lines_round_trip() {
         for c in [
             Choice::default(),
-            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false },
-            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false },
-            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true },
+            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, scale_mode: ScaleMode::Fill },
+            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false, scale_mode: ScaleMode::Stretch },
+            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, scale_mode: ScaleMode::Fit },
         ] {
             let line = c.line("abc");
             assert_eq!(Choice::parse(&line), Some(("abc", c)), "{line}");
@@ -827,17 +1002,26 @@ mod tests {
         let before_line = Choice { sharp: true, ..before_sharp };
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1"), Some(("abc", before_line)));
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t2"), None);
+        assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t0\tinvalid"), None);
     }
 
     #[test]
     fn a_picture_from_another_window_leaves_the_route_alone() {
-        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true };
+        let mine = Choice {
+            res: Res::Short(1080),
+            fps: 60,
+            mbps: 20,
+            sharp: true,
+            relay_only: true,
+            scale_mode: ScaleMode::Fit,
+        };
         assert!(!takes(&mine, &mine));
         assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
         assert!(takes(&mine, &Choice { fps: 30, ..mine }));
         assert!(takes(&mine, &Choice { sharp: false, ..mine }));
         assert!(takes(&mine, &Choice { res: Res::Native, ..mine }));
         assert!(takes(&mine, &Choice { mbps: 5, ..mine }));
+        assert!(takes(&mine, &Choice { scale_mode: ScaleMode::Fill, ..mine }));
     }
 
     #[test]
@@ -845,10 +1029,33 @@ mod tests {
         let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 165, 0, false, true));
-        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false }.quality(screen);
+        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, scale_mode: ScaleMode::Fit }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn follow_vdisplay_preserves_controller_resolution_and_aspect_ratio() {
+        // Exact 16:10, 3:2, 21:9, and portrait screens pass through 1:1.
+        assert_eq!(fit_vdisplay_dimensions(2560, 1600), (2560, 1600));
+        assert_eq!(fit_vdisplay_dimensions(2880, 1800), (2880, 1800));
+        assert_eq!(fit_vdisplay_dimensions(2880, 1920), (2880, 1920));
+        assert_eq!(fit_vdisplay_dimensions(3440, 1440), (3440, 1440));
+        assert_eq!(fit_vdisplay_dimensions(1080, 2400), (1080, 2400));
+
+        // 4K 16:10 (3840x2400) scales proportionally to 3456x2160 (exact 16:10),
+        // never mangled into 3840x2160 (16:9).
+        assert_eq!(fit_vdisplay_dimensions(3840, 2400), (3456, 2160));
+        // 5K 16:9 scales proportionally to 3840x2160.
+        assert_eq!(fit_vdisplay_dimensions(5120, 2880), (3840, 2160));
+        // 5K 32:9 scales proportionally to 3840x1080.
+        assert_eq!(fit_vdisplay_dimensions(5120, 1440), (3840, 1080));
+        // Small 3:2 scales up proportionally to 1280x852.
+        assert_eq!(fit_vdisplay_dimensions(1200, 800), (1280, 852));
+
+        let spec = follow_vdisplay_spec_for_screen(Screen { size: (2560, 1600), hz: 240, dpi_percent: 150 });
+        assert_eq!((spec.width, spec.height, spec.hz, spec.dpi_percent), (2560, 1600, 240, 150));
     }
 
     #[test]

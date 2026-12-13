@@ -368,11 +368,12 @@ impl ToRgb {
     /// Draws the top-left `stream` pixels of `pic` into `dest` of the target;
     /// the rest of the target becomes black.
     pub fn draw(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), rtv: &ID3D11RenderTargetView, dest: RECT) -> Result<()> {
-        self.draw_inner(gpu, pic, stream, rtv, dest, true)
+        self.draw_inner(gpu, pic, stream, rtv, dest, None, true)
     }
 
     /// Like [`Self::draw`], but skips clearing the render target when `dest`
-    /// covers the entire `rt_size` back buffer.
+    /// covers the entire `rt_size` back buffer, and clips the D3D11 viewport
+    /// cleanly to `rt_size` when `dest` extends past it (`ScaleMode::Fill`).
     pub fn draw_target(
         &mut self,
         gpu: &Gpu,
@@ -383,9 +384,10 @@ impl ToRgb {
         rt_size: (u32, u32),
     ) -> Result<()> {
         let needs_clear = dest.left > 0 || dest.top > 0 || dest.right < rt_size.0 as i32 || dest.bottom < rt_size.1 as i32;
-        self.draw_inner(gpu, pic, stream, rtv, dest, needs_clear)
+        self.draw_inner(gpu, pic, stream, rtv, dest, Some(rt_size), needs_clear)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_inner(
         &mut self,
         gpu: &Gpu,
@@ -393,6 +395,7 @@ impl ToRgb {
         stream: (u32, u32),
         rtv: &ID3D11RenderTargetView,
         dest: RECT,
+        rt_size: Option<(u32, u32)>,
         needs_clear: bool,
     ) -> Result<()> {
         const NONE_SRVS: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
@@ -400,6 +403,16 @@ impl ToRgb {
         unsafe { pic.tex.GetDesc(&mut desc) };
         let (dw, dh) = ((dest.right - dest.left).max(1) as f32, (dest.bottom - dest.top).max(1) as f32);
         let (sw, sh) = (stream.0.min(desc.Width).max(1) as f32, stream.1.min(desc.Height).max(1) as f32);
+        let (vp_l, vp_t, vp_w, vp_h) = match rt_size {
+            Some((rw, rh)) => {
+                let l = dest.left.max(0);
+                let t = dest.top.max(0);
+                let r = dest.right.min(rw as i32);
+                let b = dest.bottom.min(rh as i32);
+                (l as f32, t as f32, (r - l).max(1) as f32, (b - t).max(1) as f32)
+            }
+            None => (dest.left as f32, dest.top as f32, dw, dh),
+        };
         let consts = Consts {
             src_px: [sw, sh],
             inv_tex: [1.0 / desc.Width.max(1) as f32, 1.0 / desc.Height.max(1) as f32],
@@ -427,10 +440,10 @@ impl ToRgb {
             c.VSSetShader(&self.vs, None);
             c.RSSetState(&self.rast);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: dest.left as f32,
-                TopLeftY: dest.top as f32,
-                Width: dw,
-                Height: dh,
+                TopLeftX: vp_l,
+                TopLeftY: vp_t,
+                Width: vp_w,
+                Height: vp_h,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));

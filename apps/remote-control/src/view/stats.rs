@@ -272,6 +272,23 @@ pub(super) async fn stats_loop(
             Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text.to_string(), [lines, rows].concat(), true),
             None => toolbar::update(tone, badge, rows, paused),
         }
+        #[cfg(windows)]
+        crate::hud::update(crate::hud::HudMetrics {
+            tone,
+            fps: r.presented,
+            width: sw,
+            height: sh_,
+            codec: encoder.clone(),
+            path_label: path_ui.to_string(),
+            rtt_ms: path_rtt,
+            mbps,
+            total_ms: total,
+            encode_ms: ms(host.encode_p50_us),
+            net_ms,
+            decode_ms,
+            skipped_pct: skipped,
+            lost: k.lost,
+        });
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
         println!(
             "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
@@ -394,6 +411,12 @@ fn picture_line(f: &[&str]) -> bool {
         (Some("sharp"), _, _) if matches!(f.get(1).copied(), Some("on" | "off")) => {
             quality::choose(|c| c.sharp = f[1] == "on")
         }
+        (Some("scale"), _, _) => {
+            let Some(mode) = f.get(1).and_then(|s| quality::ScaleMode::parse(s)) else {
+                return false;
+            };
+            quality::choose(|c| c.scale_mode = mode);
+        }
         (Some("route"), _, _) if matches!(f.get(1).copied(), Some("auto" | "relay")) => {
             quality::choose(|c| c.relay_only = f[1] == "relay")
         }
@@ -465,6 +488,22 @@ async fn script_line(sh: &Shared, line: &str) {
             window::toggle_fullscreen();
             true
         }
+        #[cfg(windows)]
+        Some("hud") => match f.get(1).copied() {
+            Some("on") => {
+                crate::hud::set_enabled(true);
+                true
+            }
+            Some("off") => {
+                crate::hud::set_enabled(false);
+                true
+            }
+            Some("toggle") | None => {
+                crate::hud::toggle();
+                true
+            }
+            _ => false,
+        },
         Some("privacy") => match f.get(1).copied() {
             Some("on") => {
                 window::request_privacy_screen(true);

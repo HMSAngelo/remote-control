@@ -429,7 +429,10 @@ class GamepadController(
     private val inputManager = appContext.getSystemService(Context.INPUT_SERVICE) as? InputManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
-    private val pipeline = GamepadPipeline(onEmit = onSendState)
+    private val pipeline = GamepadPipeline(
+        coalesceIntervalMs = LIVE_COALESCE_INTERVAL_MS,
+        onEmit = onSendState,
+    )
     private var listening = false
     private var flushScheduled = false
     private val flushRunnable = Runnable {
@@ -438,7 +441,7 @@ class GamepadController(
             pipeline.flushPending()
             if (pipeline.hasPendingAnalog()) {
                 flushScheduled = true
-                mainHandler.postDelayed(flushRunnableRef(), 8L)
+                mainHandler.postDelayed(flushRunnableRef(), LIVE_COALESCE_INTERVAL_MS)
             }
         }
     }
@@ -448,7 +451,7 @@ class GamepadController(
     private fun scheduleFlushLocked() {
         if (!flushScheduled && pipeline.hasPendingAnalog()) {
             flushScheduled = true
-            mainHandler.postDelayed(flushRunnable, 8L)
+            mainHandler.postDelayed(flushRunnable, LIVE_COALESCE_INTERVAL_MS)
         }
     }
 
@@ -619,6 +622,7 @@ class GamepadController(
     }
 
     companion object {
+        private const val LIVE_COALESCE_INTERVAL_MS = 4L // 250 Hz low-latency analog updates
         private const val RUMBLE_DURATION_MS = 180L
     }
 }

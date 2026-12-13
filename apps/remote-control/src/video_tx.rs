@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -18,7 +18,10 @@ use rc_stream::{
     pacer,
     rate::{RateConfig, RateController},
     rate::PROBE_ABORT_MS,
-    wire::{self, Ack, ProbeResult, Report, Resend, SHARD_HDR, ShardHeader, T_ACK, T_PROBE_RESULT, T_REPORT, T_RESEND, probe_datagram},
+    wire::{
+        self, Ack, GamepadDatagram, ProbeResult, Report, Resend, SHARD_HDR, ShardHeader, T_ACK,
+        T_GAMEPAD, T_PROBE_RESULT, T_REPORT, T_RESEND, probe_datagram,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -220,6 +223,9 @@ pub struct VideoTx {
     /// Desired Opus RED redundancy level (`0`, `1`, or `2`), updated by the
     /// feedback/control tasks and read lock-free by `AudioSender`.
     audio_red_level: Arc<AtomicU8>,
+    /// Optional lock-free sink for `T_GAMEPAD` unreliable datagrams (dispatched
+    /// directly off the QUIC socket before touching `VideoTx::st`).
+    gamepad_sink: OnceLock<Arc<dyn Fn(u32, [u8; 14]) + Send + Sync>>,
 }
 
 /// Lowest bitrate the rate controller goes down to (when the highest allows).
@@ -273,6 +279,7 @@ impl VideoTx {
             ctrl_pending: ctrl_pending.clone(),
             paused: AtomicBool::new(false),
             audio_red_level,
+            gamepad_sink: OnceLock::new(),
         });
         tokio::spawn(pace(conn, prx, fps, pacer_bytes, ctrl_pending, output));
         tokio::spawn(tx.clone().read_feedback());
@@ -489,8 +496,23 @@ impl VideoTx {
         self.audio_red_level.clone()
     }
 
+    /// Registers a direct zero-hop callback for incoming `T_GAMEPAD` datagrams.
+    #[allow(dead_code)]
+    pub fn set_gamepad_sink(&self, sink: Arc<dyn Fn(u32, [u8; 14]) + Send + Sync>) {
+        let _ = self.gamepad_sink.set(sink);
+    }
+
     async fn read_feedback(self: Arc<Self>) {
         while let Ok(d) = self.conn.read_datagram().await {
+            // Fast-path: dispatch low-latency gamepad datagrams before locking video state.
+            if d.first() == Some(&T_GAMEPAD) {
+                if let Some(gp) = GamepadDatagram::parse(&d)
+                    && let Some(sink) = self.gamepad_sink.get()
+                {
+                    sink(gp.seq, gp.payload);
+                }
+                continue;
+            }
             let mut s = self.st.lock().unwrap();
             match d.first() {
                 Some(&T_ACK) => {

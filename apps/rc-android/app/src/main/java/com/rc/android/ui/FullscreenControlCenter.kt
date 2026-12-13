@@ -109,6 +109,7 @@ import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VideoScaleMode
 import kotlin.math.roundToInt
 
 internal enum class ControlCenterPage {
@@ -132,6 +133,7 @@ internal fun FullscreenControlCenterPopover(
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onCreateFollowVirtualDisplay: () -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -153,6 +155,7 @@ internal fun FullscreenControlCenterPopover(
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onToggleStatsHud: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
@@ -168,9 +171,10 @@ internal fun FullscreenControlCenterPopover(
 ) {
     val s = RcL10n.current
     val cfg = LocalConfiguration.current
+    val isTablet = cfg.smallestScreenWidthDp >= 600
     val maxPopoverH = (cfg.screenHeightDp.dp - 88.dp).coerceAtLeast(180.dp)
     val maxPopoverW = (cfg.screenWidthDp.dp - 20.dp).coerceAtLeast(240.dp)
-    val popoverW = minOf(334.dp, maxPopoverW)
+    val popoverW = minOf(if (isTablet) 400.dp else 334.dp, maxPopoverW)
     val canCreateVirtualDisplay = state.sessionPhase == SessionPhase.Connected &&
         state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
 
@@ -220,6 +224,7 @@ internal fun FullscreenControlCenterPopover(
                         onSetHostAudioVolume = onSetHostAudioVolume,
                         edgeAutoHide = edgeAutoHide,
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
+                        onToggleStatsHud = { on -> onUpdateQuality { it.copy(showStatsHud = on) } },
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
                         onCaptureMouse = onCaptureMouse,
@@ -234,6 +239,7 @@ internal fun FullscreenControlCenterPopover(
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onSelectMonitor = onSelectMonitor,
                         onCloseVirtualDisplay = onCloseVirtualDisplay,
+                        onCreateFollowVirtualDisplay = onCreateFollowVirtualDisplay,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                     )
 
@@ -309,6 +315,7 @@ private fun ControlCenterRootPage(
     liveStats: State<LiveStats>,
     canCreateVirtualDisplay: Boolean,
     onSelectMonitor: (Int) -> Unit,
+    onCreateFollowVirtualDisplay: () -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -316,6 +323,7 @@ private fun ControlCenterRootPage(
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onToggleStatsHud: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
     onCaptureMouse: (() -> Unit)?,
@@ -500,6 +508,12 @@ private fun ControlCenterRootPage(
         P2MenuSep()
 
         P2ToggleRow(
+            title = s.fsShowStatsHudTitle,
+            subtitle = if (s.isEn) "Live FPS, resolution, route RTT & bitrate" else "左上角显示实时帧率、分辨率、延迟与码率",
+            checked = state.quality.showStatsHud,
+            onCheckedChange = onToggleStatsHud,
+        )
+        P2ToggleRow(
             title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",
             subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
             checked = edgeAutoHide,
@@ -543,6 +557,7 @@ private fun ControlCenterDisplayPage(
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit,
+    onCreateFollowVirtualDisplay: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
@@ -647,31 +662,72 @@ private fun ControlCenterDisplayPage(
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
-        // Full-width bottom "+ 新建虚拟屏" button
-        if (!state.hostMac) Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (canCreate) Color(0x17FFFFFF) else Color(0x0DFFFFFF))
-                .border(0.9.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-                .alpha(if (canCreate) 1f else 0.45f)
-                .then(
-                    if (canCreate) {
-                        Modifier.liquidPress(pressedScale = 0.97f, onClick = onOpenCreateVirtualDisplay)
-                    } else {
-                        Modifier
-                    },
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "＋ ${s.createVirtualDisplay}",
-                color = Color.White,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
+        // One-tap controller-screen-matched virtual display creation + custom spec button
+        if (!state.hostMac) {
+            val spec = state.phoneSpec
+            val matchLabel = if (s.isEn) {
+                "＋ Match Screen (${spec.width}×${spec.height} · ${spec.hz}Hz)"
+            } else {
+                "＋ 新建虚拟屏（${spec.width}×${spec.height} · ${spec.hz}Hz）"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (canCreate) Color(0xFF2F80ED) else Color(0x14FFFFFF))
+                        .border(0.9.dp, Color(0x40FFFFFF), RoundedCornerShape(999.dp))
+                        .alpha(if (canCreate) 1f else 0.45f)
+                        .then(
+                            if (canCreate) {
+                                Modifier.liquidPress(pressedScale = 0.97f, onClick = onCreateFollowVirtualDisplay)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = matchLabel,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (canCreate) Color(0x17FFFFFF) else Color(0x0DFFFFFF))
+                        .border(0.9.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
+                        .alpha(if (canCreate) 1f else 0.45f)
+                        .then(
+                            if (canCreate) {
+                                Modifier.liquidPress(pressedScale = 0.96f, onClick = onOpenCreateVirtualDisplay)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.vdModeCustom,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
@@ -706,21 +762,28 @@ private fun ControlCenterQualityPage(
     val fpsOptions = remember(s) {
         listOf(
             0 to s.fsAuto,
-            30 to "30",
             60 to "60",
             90 to "90",
             120 to "120",
             144 to "144",
+            240 to "240",
         )
     }
     val brOptions = remember(s) {
         listOf(
             0 to s.fsAuto,
-            5 to "5M",
             10 to "10M",
             20 to "20M",
             40 to "40M",
             80 to "80M",
+            150 to "150M",
+        )
+    }
+    val scaleOptions = remember(s) {
+        listOf(
+            VideoScaleMode.Fit.ordinal to s.fsScaleFit,
+            VideoScaleMode.Fill.ordinal to s.fsScaleFill,
+            VideoScaleMode.Stretch.ordinal to s.fsScaleStretch,
         )
     }
     val chromaOptions = remember(s) {
@@ -756,6 +819,17 @@ private fun ControlCenterQualityPage(
             selectedValue = q.mbpsPreset,
             compactText = true,
             onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+
+        P2SectionLabel(s.fsScaleModeTitle)
+        P2SegmentedBar(
+            options = scaleOptions,
+            selectedValue = q.scaleMode.ordinal,
+            onSelect = { idx ->
+                val mode = VideoScaleMode.entries.getOrElse(idx) { VideoScaleMode.Fit }
+                onUpdateQuality { it.copy(scaleMode = mode) }
+            },
             modifier = Modifier.padding(bottom = 4.dp),
         )
 

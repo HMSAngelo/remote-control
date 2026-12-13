@@ -136,10 +136,10 @@ impl Vp {
 
     pub fn blt_views(&self, views: &VpViews, dest: RECT) -> Result<()> {
         unsafe {
-            let src_rect = RECT { left: 0, top: 0, right: self.input.0 as i32, bottom: self.input.1 as i32 };
             let full = RECT { left: 0, top: 0, right: self.output.0 as i32, bottom: self.output.1 as i32 };
+            let (src_rect, dst_rect) = clip_blt_rects(self.input, self.output, dest);
             self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src_rect));
-            self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dest));
+            self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst_rect));
             self.vctx.VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&full));
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -175,9 +175,55 @@ pub fn letterbox(src: (u32, u32), dst: (u32, u32)) -> RECT {
     RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
 }
 
+/// The smallest centred rectangle with the aspect of `src` that completely
+/// covers `dst` (aspect-preserving crop-to-fill). Coordinates may extend
+/// outside `0..dst`.
+pub fn cover(src: (u32, u32), dst: (u32, u32)) -> RECT {
+    let (sw, sh) = (src.0.max(1) as f64, src.1.max(1) as f64);
+    let (dw, dh) = (dst.0.max(1) as f64, dst.1.max(1) as f64);
+    let scale = (dw / sw).max(dh / sh);
+    let (w, h) = ((sw * scale).round().max(dw), (sh * scale).round().max(dh));
+    let (x, y) = (((dw - w) / 2.0).floor(), ((dh - h) / 2.0).floor());
+    RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
+}
+
+/// Computes the target display rectangle for `src` inside `dst` according to
+/// the active viewer [`crate::quality::ScaleMode`].
+pub fn display_rect(src: (u32, u32), dst: (u32, u32), mode: crate::quality::ScaleMode) -> RECT {
+    match mode {
+        crate::quality::ScaleMode::Fit => letterbox(src, dst),
+        crate::quality::ScaleMode::Fill => cover(src, dst),
+        crate::quality::ScaleMode::Stretch => {
+            RECT { left: 0, top: 0, right: dst.0.max(1) as i32, bottom: dst.1.max(1) as i32 }
+        }
+    }
+}
+
+/// Clips `dest` to `output` bounds and computes the matching cropped `src_rect`
+/// for `ID3D11VideoProcessor` (which requires non-negative target coords).
+pub fn clip_blt_rects(input: (u32, u32), output: (u32, u32), dest: RECT) -> (RECT, RECT) {
+    let (sw, sh) = (input.0.max(1) as i32, input.1.max(1) as i32);
+    let (ow, oh) = (output.0.max(1) as i32, output.1.max(1) as i32);
+    let dw = (dest.right - dest.left).max(1) as f64;
+    let dh = (dest.bottom - dest.top).max(1) as f64;
+    let dl = dest.left.clamp(0, ow);
+    let dt = dest.top.clamp(0, oh);
+    let dr = dest.right.clamp(dl, ow);
+    let db = dest.bottom.clamp(dt, oh);
+    if dl == dest.left && dt == dest.top && dr == dest.right && db == dest.bottom {
+        return (RECT { left: 0, top: 0, right: sw, bottom: sh }, dest);
+    }
+    let sl = (((dl - dest.left) as f64 / dw) * sw as f64).round().clamp(0.0, (sw - 1) as f64) as i32;
+    let st = (((dt - dest.top) as f64 / dh) * sh as f64).round().clamp(0.0, (sh - 1) as f64) as i32;
+    let sr = (((dr - dest.left) as f64 / dw) * sw as f64).round().clamp((sl + 1) as f64, sw as f64) as i32;
+    let sb = (((db - dest.top) as f64 / dh) * sh as f64).round().clamp((st + 1) as f64, sh as f64) as i32;
+    (RECT { left: sl, top: st, right: sr, bottom: sb }, RECT { left: dl, top: dt, right: dr, bottom: db })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quality::ScaleMode;
 
     #[test]
     fn letterbox_fits_and_centres() {
@@ -186,5 +232,23 @@ mod tests {
         assert_eq!(r.left, 150);
         let r = letterbox((3840, 2160), (1000, 1000));
         assert_eq!((r.left, r.top, r.right, r.bottom), (0, 218, 1000, 781));
+    }
+
+    #[test]
+    fn display_rect_supports_fit_fill_and_stretch() {
+        // 16:9 stream onto 16:10 monitor (2560x1600):
+        let fit = display_rect((1920, 1080), (2560, 1600), ScaleMode::Fit);
+        assert_eq!((fit.left, fit.top, fit.right, fit.bottom), (0, 80, 2560, 1520));
+
+        let fill = display_rect((1920, 1080), (2560, 1600), ScaleMode::Fill);
+        assert!(fill.left < 0 && fill.right > 2560);
+        assert_eq!((fill.top, fill.bottom), (0, 1600));
+        let (src_crop, dst_clip) = clip_blt_rects((1920, 1080), (2560, 1600), fill);
+        assert_eq!((dst_clip.left, dst_clip.top, dst_clip.right, dst_clip.bottom), (0, 0, 2560, 1600));
+        assert!(src_crop.left > 0 && src_crop.right < 1920);
+        assert_eq!((src_crop.top, src_crop.bottom), (0, 1080));
+
+        let stretch = display_rect((1920, 1080), (2560, 1600), ScaleMode::Stretch);
+        assert_eq!((stretch.left, stretch.top, stretch.right, stretch.bottom), (0, 0, 2560, 1600));
     }
 }

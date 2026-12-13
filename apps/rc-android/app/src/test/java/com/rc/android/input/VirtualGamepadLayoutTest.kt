@@ -9,8 +9,8 @@ class VirtualGamepadLayoutTest {
 
     @Test
     fun defaultsCoverAllControlsWithinSafeBounds() {
-        for (compact in listOf(true, false)) {
-            val cfg = VirtualGamepadLayoutConfig.defaultFor(compact)
+        for ((compact, tablet) in listOf(true to false, false to false, false to true)) {
+            val cfg = VirtualGamepadLayoutConfig.defaultFor(compact, tablet)
             assertTrue(cfg.alpha in VirtualGamepadLayoutConfig.MIN_ALPHA..VirtualGamepadLayoutConfig.MAX_ALPHA)
             for (id in GamepadControlId.entries) {
                 val p = cfg.placement(id)

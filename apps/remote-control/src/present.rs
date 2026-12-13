@@ -49,6 +49,7 @@ pub struct Presenter {
     wait_acquired: bool,
     cur_latency: u32,
     size: (u32, u32),
+    scale_mode: crate::quality::ScaleMode,
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
     rtv: Option<ID3D11RenderTargetView>,
@@ -117,7 +118,18 @@ impl Presenter {
                 }
                 None
             };
-            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size, shader, rtv: None, vp: None })
+            Ok(Presenter {
+                hwnd,
+                swap,
+                waitable,
+                wait_acquired: false,
+                cur_latency: 1,
+                size,
+                scale_mode: crate::quality::scale_mode(),
+                shader,
+                rtv: None,
+                vp: None,
+            })
         }
     }
 
@@ -190,7 +202,9 @@ impl Presenter {
             if !self.wait_ready(100) {
                 return Ok(None);
             }
-            let dest = vp::letterbox(stream, self.size);
+            let scale_mode = crate::quality::scale_mode();
+            self.scale_mode = scale_mode;
+            let dest = vp::display_rect(stream, self.size, scale_mode);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             if !self.shade(gpu, pic, stream, &back, dest) {
                 if gpu.is_warp {
@@ -240,6 +254,12 @@ impl Presenter {
                 let hy = cur.hot_y as f32 * th as f32 / cur.height.max(1) as f32;
                 let cx = dest.left as f32 + (cur.x_norm as f32 / 65535.0) * (dest.right - dest.left).max(1) as f32;
                 let cy = dest.top as f32 + (cur.y_norm as f32 / 65535.0) * (dest.bottom - dest.top).max(1) as f32;
+                let clip_dest = RECT {
+                    left: dest.left.max(0),
+                    top: dest.top.max(0),
+                    right: dest.right.min(self.size.0 as i32),
+                    bottom: dest.bottom.min(self.size.1 as i32),
+                };
                 shader.draw_cursor(
                     gpu,
                     rtv,
@@ -251,7 +271,7 @@ impl Presenter {
                     cy - hy,
                     tw as f32,
                     th as f32,
-                    dest,
+                    clip_dest,
                 )?;
             }
             Ok(())
@@ -266,10 +286,13 @@ impl Presenter {
         true
     }
 
-    /// The window's client area no longer matches the back buffers.
+    /// The window's client area or display scale mode no longer matches the last present.
     pub fn resized(&self) -> bool {
         if is_minimized(self.hwnd) {
             return false;
+        }
+        if crate::quality::scale_mode() != self.scale_mode {
+            return true;
         }
         let raw = raw_client_size(self.hwnd);
         raw.0 > 0 && raw.1 > 0 && (raw.0 as u32, raw.1 as u32) != self.size

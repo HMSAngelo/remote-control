@@ -191,7 +191,7 @@ impl CtrlTx {
 struct Shared {
     ctrl: CtrlTx,
     caps: watch::Sender<u8>,
-    active_conn: Mutex<Connection>,
+    active_conn: Arc<Mutex<Connection>>,
     /// Its endpoint (another one after a 线路 change).
     active_ep: Mutex<Endpoint>,
     reconnecting: AtomicBool,
@@ -220,6 +220,8 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
+    /// Set when host `Msg::Info` advertises `INFO_GAMEPAD_DGRAM_SUPPORTED` (enables 19-byte QUIC datagram fast-path).
+    gamepad_dgram_ready: Arc<AtomicBool>,
 }
 
 /// One line for the lobby, which reads this window's output: `@status
@@ -640,7 +642,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);

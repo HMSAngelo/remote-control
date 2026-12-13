@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -77,11 +78,12 @@ private val P2ResPresets = listOf(
     P2ResPreset("720p", "720p", 1280, 720),
     P2ResPreset("1080p", "1080p", 1920, 1080),
     P2ResPreset("2K", "2K", 2560, 1440),
+    P2ResPreset("平板 16:10", "16:10", 2560, 1600),
     P2ResPreset("4K", "4K", 3840, 2160),
     P2ResPreset("手机竖", "Phone", 1080, 2340),
 )
 
-private val P2HzPresets = listOf(30, 60, 90, 120, 144)
+private val P2HzPresets = listOf(60, 90, 120, 144, 165, 240)
 
 private fun isP2VdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean {
     val hi = maxOf(width, height)
@@ -272,12 +274,13 @@ fun CreateVirtualDisplayOverlay(
                 .padding(horizontal = 14.dp, vertical = 20.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
             FloatingGlass(
                 cornerRadius = 28.dp,
                 darkOverlay = true,
                 elevation = 24.dp,
                 modifier = Modifier
-                    .widthIn(max = 356.dp)
+                    .widthIn(max = if (isTablet) 440.dp else 356.dp)
                     .fillMaxWidth()
                     .heightIn(max = 580.dp)
                     .clickable(

@@ -378,6 +378,7 @@ fn test_look() -> Look {
         no_display: false,
         audio_enabled: true,
         audio_mute_host: false,
+        hud_enabled: false,
         host_mac: false,
     }
 }
@@ -438,6 +439,7 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
         .expect("privacy toggle button hit rect");
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleHud)));
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
     st.mon_hits = hits;
     let cx = (toggle_rect.left + toggle_rect.right) / 2;

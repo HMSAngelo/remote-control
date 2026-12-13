@@ -28,6 +28,7 @@ import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VideoScaleMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -499,9 +500,10 @@ internal fun computeWindowAutoFocus(
     sw: Int,
     sh: Int,
     maxZoom: Float = 6.0f,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ): AutoFocusViewport? {
     if (cw <= 0f || ch <= 0f || rw <= 0.02f || rh <= 0.02f) return null
-    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
+    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh, scaleMode) ?: return null
     val fitZoomX = cw / (rw * baseW)
     val fitZoomY = ch / (rh * baseH)
     val targetZoom = (minOf(fitZoomX, fitZoomY) * 0.98f).coerceIn(1f, maxZoom)
@@ -511,18 +513,32 @@ internal fun computeWindowAutoFocus(
     val cy = (ry + rh * 0.5f).coerceIn(0f, 1f)
     val rawPanX = (0.5f - cx) * scaledW
     val rawPanY = (0.5f - cy) * scaledH
-    val (clampedX, clampedY) = clampPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh)
+    val (clampedX, clampedY) = clampPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh, scaleMode)
     return AutoFocusViewport(targetZoom, clampedX, clampedY)
 }
 
-internal fun computeVideoRect(cw: Float, ch: Float, sw: Int, sh: Int): Pair<Float, Float>? {
+internal fun computeVideoRect(
+    cw: Float,
+    ch: Float,
+    sw: Int,
+    sh: Int,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
+): Pair<Float, Float>? {
     if (cw <= 0f || ch <= 0f) return null
     val streamAspect = (sw.coerceAtLeast(1).toFloat() / sh.coerceAtLeast(1).toFloat()).coerceIn(0.25f, 4.0f)
     val viewAspect = cw / ch
-    return if (viewAspect > streamAspect) {
-        (ch * streamAspect) to ch
-    } else {
-        cw to (cw / streamAspect)
+    return when (scaleMode) {
+        VideoScaleMode.Fit -> if (viewAspect > streamAspect) {
+            (ch * streamAspect) to ch
+        } else {
+            cw to (cw / streamAspect)
+        }
+        VideoScaleMode.Fill -> if (viewAspect > streamAspect) {
+            cw to (cw / streamAspect)
+        } else {
+            (ch * streamAspect) to ch
+        }
+        VideoScaleMode.Stretch -> cw to ch
     }
 }
 
@@ -579,8 +595,9 @@ internal fun hostDesktopToScreenScale(
     sh: Int,
     monitor: MonitorInfo?,
     zoom: Float,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ): Float {
-    val (baseW, _) = computeVideoRect(cw, ch, sw, sh) ?: return 1f
+    val (baseW, _) = computeVideoRect(cw, ch, sw, sh, scaleMode) ?: return 1f
     val streamW = sw.coerceAtLeast(1).toFloat()
     val streamAspect = streamW / sh.coerceAtLeast(1).toFloat()
     val desktopW = monitor
@@ -599,8 +616,9 @@ internal fun clampPanOffset(
     ch: Float,
     sw: Int,
     sh: Int,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ): Pair<Float, Float> {
-    val vr = computeVideoRect(cw, ch, sw, sh) ?: return 0f to 0f
+    val vr = computeVideoRect(cw, ch, sw, sh, scaleMode) ?: return 0f to 0f
     val maxX = ((vr.first * scale - cw).coerceAtLeast(0f)) * 0.5f
     val maxY = ((vr.second * scale - ch).coerceAtLeast(0f)) * 0.5f
     return px.coerceIn(-maxX, maxX) to py.coerceIn(-maxY, maxY)
@@ -616,8 +634,9 @@ internal fun mapScreenToStream(
     px: Float,
     py: Float,
     clamp: Boolean = true,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ): Pair<Float, Float>? {
-    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
+    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh, scaleMode) ?: return null
     // Exact mirror of GlVideoSurfaceView.drawFrame() & fragment shader uVideoRect math
     val scaledW = baseW * scale
     val scaledH = baseH * scale
@@ -639,8 +658,9 @@ internal fun mapStreamToScreen(
     scale: Float,
     px: Float,
     py: Float,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
 ): Offset? {
-    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
+    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh, scaleMode) ?: return null
     val scaledW = baseW * scale
     val scaledH = baseH * scale
     val left = cw * 0.5f + px - scaledW * 0.5f

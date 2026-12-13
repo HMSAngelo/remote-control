@@ -284,7 +284,7 @@ pub(super) fn run_connected(
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
-        active_conn: Mutex::new(conn.clone()),
+        active_conn: Arc::new(Mutex::new(conn.clone())),
         active_ep: Mutex::new(route.ep.clone()),
         reconnecting: AtomicBool::new(false),
         quit: AtomicBool::new(false),
@@ -303,6 +303,7 @@ pub(super) fn run_connected(
         no_sas: Mutex::default(),
         gamepad: Mutex::default(),
         gamepad_ready: Arc::new(AtomicBool::new(false)),
+        gamepad_dgram_ready: Arc::new(AtomicBool::new(false)),
     });
     let id = a.id.to_string();
     crate::quality::start(&id, a.fps, a.mbps);
@@ -497,11 +498,21 @@ pub(super) fn run_connected(
     status("connected");
     let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
     if primary && !a.view_only {
-        *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
+        #[cfg(windows)]
+        let viewer = crate::gamepad::GamepadViewer::start(
+            ctrl_tx.clone(),
+            sh.active_conn.clone(),
+            wstate.focused.clone(),
+            sh.gamepad_ready.clone(),
+            sh.gamepad_dgram_ready.clone(),
+        );
+        #[cfg(not(windows))]
+        let viewer = crate::gamepad::GamepadViewer::start(
             ctrl_tx.clone(),
             wstate.focused.clone(),
             sh.gamepad_ready.clone(),
-        )));
+        );
+        *sh.gamepad.lock().unwrap() = Some(Arc::new(viewer));
     }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
@@ -594,6 +605,7 @@ pub(super) fn run_connected(
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
+                        sh.gamepad_dgram_ready.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
@@ -671,6 +683,7 @@ pub(super) fn run_connected(
                         };
                         HOST_POPOUTS.store(false, Ordering::Release);
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
+                        sh.gamepad_dgram_ready.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");

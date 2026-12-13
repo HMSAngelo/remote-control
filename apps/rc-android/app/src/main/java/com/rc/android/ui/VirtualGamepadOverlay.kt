@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -195,6 +196,7 @@ fun VirtualGamepadOverlay(
             .navigationBarsPadding(),
     ) {
         val compact = maxWidth < 560.dp
+        val isTablet = !compact && LocalConfiguration.current.smallestScreenWidthDp >= 600
         val density = LocalDensity.current
         val canvasW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val canvasH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
@@ -490,7 +492,7 @@ fun VirtualGamepadOverlay(
                             EditorChip(
                                 label = if (isZh) "重置" else "Reset",
                                 active = false,
-                                onClick = { updateLayout(VirtualGamepadLayoutConfig.defaultFor(compact)) },
+                                onClick = { updateLayout(VirtualGamepadLayoutConfig.defaultFor(compact, isTablet)) },
                             )
                         }
 

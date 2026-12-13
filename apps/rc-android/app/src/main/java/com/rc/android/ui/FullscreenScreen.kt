@@ -148,6 +148,7 @@ fun FullscreenScreen(
     onSetAudioLossless: (Boolean) -> Unit,
     onSetAudioChannels: (Int) -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onCreateFollowVirtualDisplay: () -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -490,13 +491,14 @@ fun FullscreenScreen(
     // long-press haptic some phones barely play.
     val context = LocalContext.current
     val isGamepadCompact = config.screenWidthDp < 560
+    val isGamepadTablet = !isGamepadCompact && config.smallestScreenWidthDp >= 600
     var gamepadEditing by remember { mutableStateOf(false) }
-    var gamepadLayout by remember(isGamepadCompact) {
-        mutableStateOf(VirtualGamepadLayoutStore.load(context, isGamepadCompact))
+    var gamepadLayout by remember(isGamepadCompact, isGamepadTablet) {
+        mutableStateOf(VirtualGamepadLayoutStore.load(context, isGamepadCompact, isGamepadTablet))
     }
     fun updateGamepadLayout(next: VirtualGamepadLayoutConfig) {
         gamepadLayout = next
-        VirtualGamepadLayoutStore.save(context, isGamepadCompact, next)
+        VirtualGamepadLayoutStore.save(context, isGamepadCompact, next, isGamepadTablet)
     }
 
     var menuPage by remember { mutableStateOf(ControlCenterPage.Root) }
@@ -611,6 +613,7 @@ fun FullscreenScreen(
             ch = size.height.toFloat(),
             sw = focusSw,
             sh = focusSh,
+            scaleMode = state.quality.scaleMode,
         )
         if (focus != null) {
             zoomScale = focus.zoomScale
@@ -758,6 +761,7 @@ fun FullscreenScreen(
                     scale = zoomScale,
                     px = panX,
                     py = panY,
+                    scaleMode = state.quality.scaleMode,
                 )
                 val visibleTop = topCoveredPx + liftMarginPx
                 val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
@@ -813,6 +817,7 @@ fun FullscreenScreen(
         scale = zoomScale,
         px = panX,
         py = liveEffectivePanY(),
+        scaleMode = currentState.quality.scaleMode,
     )
 
     fun liveMapToStream(offset: Offset, clamp: Boolean = true): Pair<Float, Float>? = mapScreenToStream(
@@ -825,6 +830,7 @@ fun FullscreenScreen(
         px = panX,
         py = liveEffectivePanY(),
         clamp = clamp,
+        scaleMode = currentState.quality.scaleMode,
     )
 
     fun liveClampPan(px: Float, py: Float, scale: Float): Pair<Float, Float> = clampPanOffset(
@@ -835,6 +841,7 @@ fun FullscreenScreen(
         ch = videoContainerSize.height.toFloat(),
         sw = currentState.streamMeta.width,
         sh = currentState.streamMeta.height,
+        scaleMode = currentState.quality.scaleMode,
     )
 
     fun liveAutoPanForCursor(nx: Float, ny: Float) {
@@ -861,7 +868,7 @@ fun FullscreenScreen(
         val sh = st.streamMeta.height.coerceAtLeast(1).toFloat()
         val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
         val ch = videoContainerSize.height.toFloat().coerceAtLeast(1f)
-        val (vidW, vidH) = computeVideoRect(cw, ch, sw.toInt(), sh.toInt()) ?: (cw to ch)
+        val (vidW, vidH) = computeVideoRect(cw, ch, sw.toInt(), sh.toInt(), st.quality.scaleMode) ?: (cw to ch)
         val effW = (vidW * zoomScale).coerceAtLeast(1f)
         val effH = (vidH * zoomScale).coerceAtLeast(1f)
 
@@ -1078,6 +1085,7 @@ fun FullscreenScreen(
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
                 onSurfaceDestroyed = onSurfaceDestroyed,
+                scaleMode = state.quality.scaleMode,
                 zoomScale = zoomScale,
                 panX = panX,
                 panY = liveEffectivePanY(),
@@ -1169,9 +1177,9 @@ fun FullscreenScreen(
             }
         }
 
-        // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
+        // Real-time floating Performance HUD overlay in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud) {
-            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
+            StatsHudBadge(liveStats, state.streamMeta, Modifier.align(Alignment.TopStart))
         }
 
         // Virtual Gamepad overlay: sits ABOVE the remote video canvas so lockTouch / pureGamepadMode
@@ -1308,6 +1316,10 @@ fun FullscreenScreen(
                 onSelectMonitor = { idx ->
                     onSelectMonitor(idx)
                 },
+                onCreateFollowVirtualDisplay = {
+                    onMenuExpandedChange(false)
+                    onCreateFollowVirtualDisplay()
+                },
                 onOpenCreateVirtualDisplay = {
                     onMenuExpandedChange(false)
                     onOpenCreateVirtualDisplay()
@@ -1316,6 +1328,7 @@ fun FullscreenScreen(
                 onSetMonitorDpi = onSetMonitorDpi,
                 onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                 onUpdateQuality = onUpdateQuality,
+                onToggleStatsHud = { on -> onUpdateQuality { it.copy(showStatsHud = on) } },
                 onToggleAudioEnabled = onToggleAudioEnabled,
                 onSetAudioVolume = onSetAudioVolume,
                 onToggleHostAudioMute = onToggleHostAudioMute,
@@ -1479,7 +1492,13 @@ fun FullscreenScreen(
                             val nowMs = SystemClock.uptimeMillis()
                             val actualDx = cx - prevPanX
                             val actualDy = cy - prevPanY
-                            val (vidW, vidH) = computeVideoRect(cw, ch, st.streamMeta.width, st.streamMeta.height)
+                            val (vidW, vidH) = computeVideoRect(
+                                cw,
+                                ch,
+                                st.streamMeta.width,
+                                st.streamMeta.height,
+                                st.quality.scaleMode,
+                            )
                                 ?: (cw to ch)
                             val effW = (vidW * zoomScale).coerceAtLeast(1f)
                             val effH = (vidH * zoomScale).coerceAtLeast(1f)

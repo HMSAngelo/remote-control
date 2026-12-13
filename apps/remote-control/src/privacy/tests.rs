@@ -100,8 +100,10 @@ fn choose_virtual_spec_clamps_physical_modes() {
     assert_eq!(choose_virtual_spec(5120, 2880, 300), (3840, 2160, 240));
     // Portrait panel preserved cleanly.
     assert_eq!(choose_virtual_spec(1080, 1920, 60), (1080, 1920, 60));
-    // Below minimum clamped cleanly.
-    assert_eq!(choose_virtual_spec(800, 600, 30), (1280, 720, 60));
+    // Below minimum scaled up proportionally while preserving aspect ratio (4:3 -> 1280x960).
+    assert_eq!(choose_virtual_spec(800, 600, 30), (1280, 960, 60));
+    // Oversized 16:10 scaled down proportionally without distorting aspect ratio.
+    assert_eq!(choose_virtual_spec(3840, 2400, 120), (3456, 2160, 120));
 }
 
 #[test]

@@ -14,7 +14,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
@@ -71,6 +75,7 @@ import com.rc.android.input.GameMouseCursor
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
 import com.rc.android.model.RcUiState
+import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -125,6 +130,7 @@ internal fun FullscreenCursorOverlay(
         sh = state.streamMeta.height,
         monitor = state.monitors.getOrNull(state.currentMonitorIndex),
         zoom = zoomScale,
+        scaleMode = state.quality.scaleMode,
     )
     val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
     if (glyph != null) {
@@ -280,37 +286,129 @@ internal fun FullscreenTapRippleOverlay(
     }
 }
 
-/** Live FPS + RTT badge (never intercepts touch). Reads [liveStats] here so its 4 Hz updates recompose only the badge. */
+/**
+ * Real-time click-through floating Performance HUD overlay (never intercepts touch).
+ * Reads [liveStats] locally so 4 Hz updates recompose only this overlay.
+ * Automatically adapts between compact pill on narrow portrait phones and full 2-line telemetry card
+ * on tablets and landscape phones.
+ */
 @Composable
-internal fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Modifier) {
+internal fun StatsHudBadge(
+    liveStats: State<LiveStats>,
+    streamMeta: StreamMeta = StreamMeta(),
+    modifier: Modifier = Modifier,
+) {
     val stats = liveStats.value
-    val hudText = buildString {
-        if (stats.fps > 0) append("${stats.fps} fps")
-        if (stats.rttMs > 0) {
-            if (isNotEmpty()) append(" · ")
-            append("${stats.rttMs} ms")
+    val s = RcL10n.current
+    val cfg = LocalConfiguration.current
+    val isCompactPhone = cfg.screenWidthDp < 520
+    val codecShort = remember(streamMeta.encoder) {
+        val low = streamMeta.encoder.lowercase()
+        when {
+            "4:4:4" in low || "444" in low -> "HEVC 4:4:4"
+            "hevc" in low || "265" in low -> "HEVC"
+            "264" in low -> "H.264"
+            else -> ""
         }
     }
-    if (hudText.isEmpty()) return
+    val routeText = when (stats.pathKind) {
+        "direct" -> s.statusDirect
+        "relay" -> s.statusRelay
+        "public" -> if (s.isEn) "Public" else "公共节点"
+        else -> ""
+    }
+    val dotColor = when {
+        stats.pathKind == "direct" && stats.rttMs in 1..40 -> Color(0xFF30D158)
+        stats.pathKind == "direct" || (stats.pathKind == "relay" && stats.rttMs in 1..80) -> Color(0xFFFFB340)
+        stats.fps > 0 && stats.rttMs in 1..45 -> Color(0xFF30D158)
+        stats.fps > 0 -> Color(0xFFFFB340)
+        else -> Color(0xFFFF453A)
+    }
+    val mbps = stats.kbps / 1000f
+    val mbpsText = if (stats.kbps > 0) String.format(java.util.Locale.US, "%.1f Mbps", mbps) else ""
+    val resText = if (streamMeta.width > 0 && streamMeta.height > 0) {
+        "${streamMeta.width}×${streamMeta.height}"
+    } else {
+        ""
+    }
+    val line1 = buildString {
+        if (stats.fps > 0) append("${stats.fps} FPS")
+        if (resText.isNotEmpty() && !isCompactPhone) {
+            if (isNotEmpty()) append(" · ")
+            append(resText)
+            if (codecShort.isNotEmpty()) append(" $codecShort")
+        }
+        if (stats.rttMs > 0) {
+            if (isNotEmpty()) append(" · ")
+            if (routeText.isNotEmpty()) append("$routeText ")
+            append("${stats.rttMs}ms")
+        } else if (routeText.isNotEmpty()) {
+            if (isNotEmpty()) append(" · ")
+            append(routeText)
+        }
+        if (isCompactPhone && mbpsText.isNotEmpty()) {
+            if (isNotEmpty()) append(" · ")
+            append(mbpsText)
+        }
+    }
+    val line2 = if (!isCompactPhone) {
+        buildString {
+            if (mbpsText.isNotEmpty()) append(mbpsText)
+            if (streamMeta.fps > 0) {
+                if (isNotEmpty()) append(" · ")
+                append(if (s.isEn) "Target ${streamMeta.fps}Hz" else "目标 ${streamMeta.fps}Hz")
+            }
+        }
+    } else {
+        ""
+    }
+    if (line1.isEmpty()) return
+    val shape = RoundedCornerShape(if (line2.isNotEmpty()) 11.dp else 999.dp)
     Box(
         modifier = modifier
             .displayCutoutPadding()
-            .padding(start = 12.dp, top = 12.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .background(Color(0x730E1014))
-            .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+            .padding(start = 12.dp, top = 10.dp)
+            .clip(shape)
+            .background(Color(0xA60E1117))
+            .border(0.6.dp, Color(0x33FFFFFF), shape)
+            .padding(horizontal = 10.dp, vertical = if (line2.isNotEmpty()) 6.dp else 4.dp),
     ) {
-        Text(
-            text = hudText,
-            color = Color(0xE6FFFFFF),
-            style = TextStyle(
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                fontFeatureSettings = "tnum",
-            ),
-            maxLines = 1,
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.5.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = line1,
+                    color = Color(0xF2FFFFFF),
+                    style = TextStyle(
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                )
+            }
+            if (line2.isNotEmpty()) {
+                Text(
+                    text = line2,
+                    color = Color(0xB3D0D6E2),
+                    style = TextStyle(
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 12.5.dp),
+                )
+            }
+        }
     }
 }
 

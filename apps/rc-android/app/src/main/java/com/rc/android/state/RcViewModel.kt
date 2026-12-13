@@ -54,6 +54,7 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VideoScaleMode
 import com.rc.android.ui.DockIconNormalizer
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VdisplayPref
@@ -169,6 +170,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         initialized = true
         val savedShowStatsHud = loadShowStatsHud(appCtx)
+        val savedScaleMode = loadScaleMode(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         val customName = sp.getString("device_name", "").orEmpty()
@@ -178,7 +180,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         _ui.update {
             it.copy(
-                quality = QualityPrefs(showStatsHud = savedShowStatsHud),
+                quality = QualityPrefs(scaleMode = savedScaleMode, showStatsHud = savedShowStatsHud),
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
@@ -554,8 +556,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         val initFitW = 3840
         val initFitH = 2160
         val showStatsHud = _ui.value.quality.showStatsHud
-        val devQuality = appContext?.let { loadDeviceQualityPrefs(it, device.id, showStatsHud) }
-            ?: QualityPrefs(showStatsHud = showStatsHud)
+        val scaleMode = _ui.value.quality.scaleMode
+        val devQuality = appContext?.let { loadDeviceQualityPrefs(it, device.id, scaleMode, showStatsHud) }
+            ?: QualityPrefs(scaleMode = scaleMode, showStatsHud = showStatsHud)
         decoder.setActiveLayer(AppLayer.Hub.ordinal)
         _ui.update {
             it.withoutSession().copy(
@@ -663,6 +666,28 @@ class RcViewModel : ViewModel(), NativeCallback {
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
         sessionCtrlExecutor.execute { RcNative.nativeDisconnect() }
+    }
+
+    fun refreshPhoneDisplaySpec(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
+        val next = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        _ui.update { if (it.phoneSpec == next) it else it.copy(phoneSpec = next) }
+    }
+
+    fun createFollowVirtualDisplay(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
+        val st = _ui.value
+        if (st.hostMac) return
+        val spec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        _ui.update { it.copy(phoneSpec = spec) }
+        if (st.vdriverStatus != VDRIVER_INSTALLED) {
+            openCreateVirtualDisplay(forNoDisplay = false)
+            return
+        }
+        createVirtualDisplay(
+            followController = true,
+            customWidth = spec.width,
+            customHeight = spec.height,
+            customHz = spec.hz,
+        )
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
@@ -885,6 +910,9 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (next.showStatsHud != prev.showStatsHud) {
                 saveShowStatsHud(ctx, next.showStatsHud)
             }
+            if (next.scaleMode != prev.scaleMode) {
+                saveScaleMode(ctx, next.scaleMode)
+            }
             val devId = st.activeDevice?.id
             if (!devId.isNullOrEmpty() && (
                     next.resPreset != prev.resPreset ||
@@ -1087,7 +1115,24 @@ class RcViewModel : ViewModel(), NativeCallback {
             .apply()
     }
 
-    private fun loadDeviceQualityPrefs(ctx: Context, deviceId: String, showStatsHud: Boolean): QualityPrefs {
+    private fun loadScaleMode(ctx: Context): VideoScaleMode =
+        VideoScaleMode.fromPref(
+            ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+                .getString("scale_mode", null),
+        )
+
+    private fun saveScaleMode(ctx: Context, mode: VideoScaleMode) {
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("scale_mode", mode.prefValue)
+            .apply()
+    }
+
+    private fun loadDeviceQualityPrefs(
+        ctx: Context,
+        deviceId: String,
+        scaleMode: VideoScaleMode,
+        showStatsHud: Boolean,
+    ): QualityPrefs {
         val sp = ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
         val prefix = deviceQualityPrefix(deviceId)
         val rawRes = sp.getInt("${prefix}res", 0)
@@ -1097,10 +1142,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         val rawRelayOnly = sp.getBoolean("${prefix}relay_only", false)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
-            fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
-            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
+            fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144, 240)) rawFps else 0,
+            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80, 120, 150)) rawMbps else 0,
             yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
+            scaleMode = scaleMode,
             showStatsHud = showStatsHud,
         )
     }

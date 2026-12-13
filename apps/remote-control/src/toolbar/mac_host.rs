@@ -473,6 +473,36 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     }
 
     let rh = px(34);
+    // Performance HUD overlay toggle row with live ON/OFF switch.
+    {
+        let sw_r = w - pad - px(10);
+        let sw_l = sw_r - px(28);
+        elems.push(MonElem::Button {
+            r: rect(pad, y, w - pad, y + rh),
+            radius: px(8),
+            text: String::new(),
+            action: MonAction::ToggleHud,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::ActionIcon {
+            cx: pad + px(16),
+            cy: y + rh / 2,
+            kind: ActionIconKind::PerfHud,
+            color: if look.hud_enabled { pal.green } else { pal.text2 },
+        });
+        elems.push(MonElem::Text {
+            r: rect(pad + px(34), y, sw_l - px(8), y + rh),
+            text: tr("实时性能悬浮窗", "Performance HUD").into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Regular,
+        });
+        switch(&mut elems, px, pal, sw_r, y, rh, look.hud_enabled);
+        y += rh;
+    }
     for (icon_kind, title, hint, action) in items {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),
@@ -551,9 +581,10 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
     let map = mac_keys::key_map();
-    let shortcuts: [(&str, &str); 5] = [
+    let shortcuts: [(&str, &str); 6] = [
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
         (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
+        (tr("实时性能悬浮窗", "Performance HUD overlay"), "Ctrl+Alt+Shift+S"),
         (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
         (tr("强制退出应用", "Force Quit"), tr("Ctrl+Alt+Esc 或 End", "Ctrl+Alt+Esc or End")),

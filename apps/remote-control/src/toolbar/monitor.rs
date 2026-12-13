@@ -43,6 +43,7 @@ pub(super) enum BtnStyle {
 pub(super) enum ActionIconKind {
     Popout,
     PullWindow,
+    PerfHud,
     GameMouse,
     SendSas,
     Terminal,
@@ -84,10 +85,21 @@ pub(super) fn sync_mon_pref(st: &mut State) {
     }
     st.mon_synced_dev = dev.clone();
     let pref = quality::vdisp_pref(&dev);
-    st.mon_preset = if pref.auto_mode { MonPreset::Follow } else { MonPreset::Custom };
-    st.mon_w_buf = pref.custom_w.to_string();
-    st.mon_h_buf = pref.custom_h.to_string();
-    st.mon_hz_buf = pref.custom_hz.to_string();
+    let follow = quality::follow_vdisplay_spec();
+    // Always default to matching the controller's screen resolution/aspect ratio.
+    st.mon_preset = MonPreset::Follow;
+    let is_legacy_default = pref.custom_w == crate::vdisplay::DEFAULT_WIDTH
+        && pref.custom_h == crate::vdisplay::DEFAULT_HEIGHT
+        && pref.custom_hz == crate::vdisplay::DEFAULT_HZ;
+    if is_legacy_default {
+        st.mon_w_buf = follow.width.to_string();
+        st.mon_h_buf = follow.height.to_string();
+        st.mon_hz_buf = follow.hz.to_string();
+    } else {
+        st.mon_w_buf = pref.custom_w.to_string();
+        st.mon_h_buf = pref.custom_h.to_string();
+        st.mon_hz_buf = pref.custom_hz.to_string();
+    }
 }
 
 pub(super) fn validate_mon_draft(st: &State) -> Option<String> {
@@ -908,17 +920,29 @@ pub(super) fn monitor_menu_layout_inner(
         elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
         y += px(5);
 
-        // + 新建虚拟屏 row
+        // + 新建虚拟屏 row: 1-click creates a virtual display matching the controller's exact
+        // screen resolution, aspect ratio, refresh rate, and DPI; a compact "自定义" chip opens
+        // the manual spec editor.
         let add_h = px(34);
         let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
         let can_add = look.input && !full;
-        let add_txt = tr("新建虚拟屏", "New virtual display");
+        let direct_follow = can_add && look.vdriver_status == VDRIVER_INSTALLED;
+        let follow = quality::follow_vdisplay_spec();
+        let add_txt: String = if direct_follow {
+            if is_en() {
+                format!("New virtual ({}×{} · {}Hz)", follow.width, follow.height, follow.hz)
+            } else {
+                format!("新建虚拟屏（{}×{} · {}Hz）", follow.width, follow.height, follow.hz)
+            }
+        } else {
+            tr("新建虚拟屏", "New virtual display").into()
+        };
         let add_col = if can_add { pal.link } else { pal.text3 };
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + add_h),
             radius: px(8),
             text: String::new(),
-            action: MonAction::OpenCreate,
+            action: if direct_follow { MonAction::CreateFollowDirect } else { MonAction::OpenCreate },
             style: BtnStyle::Row,
             active: false,
             disabled: !can_add,
@@ -931,6 +955,8 @@ pub(super) fn monitor_menu_layout_inner(
             color: add_col,
         });
         let add_l = pad + px(10) + px(13) + px(10);
+        let cust_lbl = tr("自定义", "Custom");
+        let cust_w = if direct_follow { c.text_width(cust_lbl, f_xs) + px(16) } else { 0 };
         let aux_txt = if !look.input {
             Some(tr("仅观看模式", "View-only"))
         } else if full {
@@ -938,15 +964,33 @@ pub(super) fn monitor_menu_layout_inner(
         } else {
             None
         };
-        let aux_w = aux_txt.map_or(0, |t| c.text_width(t, f_xs) + px(12));
+        let aux_w = if direct_follow {
+            cust_w + px(8)
+        } else {
+            aux_txt.map_or(0, |t| c.text_width(t, f_xs) + px(12))
+        };
         elems.push(MonElem::Text {
-            r: rect(add_l, y, w - pad - px(8) - aux_w, y + add_h),
-            text: add_txt.into(),
+            r: rect(add_l, y, (w - pad - px(8) - aux_w).max(add_l + px(40)), y + add_h),
+            text: add_txt,
             color: add_col,
             center: false,
             font: MonFont::Regular,
         });
-        if let Some(aux) = aux_txt {
+        if direct_follow {
+            let ch = px(22);
+            let cl = w - pad - px(8) - cust_w;
+            let ct = y + (add_h - ch) / 2;
+            elems.push(MonElem::Button {
+                r: rect(cl, ct, cl + cust_w, ct + ch),
+                radius: ch / 2,
+                text: cust_lbl.into(),
+                action: MonAction::OpenCreate,
+                style: BtnStyle::Chip,
+                active: false,
+                disabled: false,
+                font: MonFont::Tiny,
+            });
+        } else if let Some(aux) = aux_txt {
             let tw = c.text_width(aux, f_xs);
             elems.push(MonElem::Text {
                 r: rect(w - pad - px(8) - tw - 2, y, w - pad - px(8), y + add_h),
@@ -1137,9 +1181,10 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
 
-    let shortcuts: [(&str, &str); 5] = [
+    let shortcuts: [(&str, &str); 6] = [
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
         (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
+        (tr("实时性能悬浮窗", "Performance HUD overlay"), "Ctrl+Alt+Shift+S"),
         (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
         (tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), "Ctrl+Alt+End"),
@@ -1480,6 +1525,52 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     }
 
     let rh = px(34);
+    // Performance HUD overlay toggle row with live ON/OFF switch.
+    {
+        let sw_w = px(28);
+        let sw_h = px(16);
+        let knob_d = px(12);
+        let sw_r = w - pad - px(10);
+        let sw_l = sw_r - sw_w;
+        let sw_t = y + (rh - sw_h) / 2;
+        elems.push(MonElem::Button {
+            r: rect(pad, y, w - pad, y + rh),
+            radius: px(8),
+            text: String::new(),
+            action: MonAction::ToggleHud,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::ActionIcon {
+            cx: pad + px(16),
+            cy: y + rh / 2,
+            kind: ActionIconKind::PerfHud,
+            color: if look.hud_enabled { pal.green } else { pal.text2 },
+        });
+        elems.push(MonElem::Text {
+            r: rect(pad + px(34), y, sw_l - px(8), y + rh),
+            text: tr("实时性能悬浮窗", "Performance HUD").into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::Fill {
+            r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
+            radius: sw_h / 2,
+            fill: Some(if look.hud_enabled { pal.green } else { pal.slider_track }),
+            outline: None,
+        });
+        let knob_x = if look.hud_enabled { sw_r - px(2) - knob_d } else { sw_l + px(2) };
+        elems.push(MonElem::Fill {
+            r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
+            radius: knob_d / 2,
+            fill: Some(pal.slider_knob),
+            outline: None,
+        });
+        y += rh;
+    }
     for (icon_kind, title, hint, action) in items {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),
@@ -1708,6 +1799,11 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             ln(&[(2.0, 5.2), (12.0, 5.2)]);
             ln(&[(8.8, 7.2), (5.4, 9.6)]);
             ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+        }
+        ActionIconKind::PerfHud => {
+            // Live performance pulse / telemetry monitor glyph.
+            ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
+            ln(&[(2.8, 7.8), (5.0, 7.8), (6.3, 4.6), (7.9, 9.4), (9.2, 6.6), (11.2, 6.6)]);
         }
         ActionIconKind::GameMouse => {
             ln(&[(7.0, 1.0), (7.0, 5.0)]);

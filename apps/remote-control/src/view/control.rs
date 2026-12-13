@@ -76,6 +76,7 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Info { width, height, encoder, streaming: s } => {
                     HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
                     HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
+                    sh.gamepad_dgram_ready.store(s.gamepad_dgram_supported, Ordering::Release);
                     log!(
                         "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
                         s.fps,

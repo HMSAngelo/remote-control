@@ -1,6 +1,7 @@
 //! Where a key event from the viewer's low-level keyboard hook goes: to the
 //! host, to the local system, or to one of the session hotkeys.
 //! Ctrl+Alt+Shift+Q quits, Ctrl+Alt+Shift+Z gives keyboard and mouse back,
+//! Ctrl+Alt+Shift+S toggles the floating performance HUD,
 //! Ctrl+Alt+Shift+Left / Right / 1..9 switch the host's display,
 //! Ctrl+Alt+End asks for Ctrl+Alt+Del on the host.
 
@@ -27,6 +28,7 @@ const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
 const VK_Q: u32 = 'Q' as u32;
+const VK_S: u32 = 'S' as u32;
 const VK_Z: u32 = 'Z' as u32;
 const VK_END: u32 = 0x23;
 const VK_LEFT: u32 = 0x25;
@@ -69,6 +71,7 @@ pub enum Route {
     Drop,
     Quit,
     Release,
+    ToggleHud,
     /// Ctrl+Alt+End: ask the host for Ctrl+Alt+Del.
     Sas,
     Monitor(MonitorKey),
@@ -121,6 +124,7 @@ impl KeyRouter {
         if ctrl && alt && (local.shift || held(SHIFT)) {
             match vk {
                 VK_Q => return Route::Quit,
+                VK_S => return Route::ToggleHud,
                 VK_Z => return Route::Release,
                 _ => {}
             }
@@ -170,6 +174,7 @@ mod tests {
             assert!(matches!(r.route(vk, s, true, NONE), Route::Remote { .. }));
         }
         assert_eq!(r.route(VK_Z, 0x2C, true, NONE), Route::Release);
+        assert_eq!(r.route(VK_S, 0x1F, true, NONE), Route::ToggleHud);
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.
         let local = Mods { ctrl: true, alt: true, shift: false };

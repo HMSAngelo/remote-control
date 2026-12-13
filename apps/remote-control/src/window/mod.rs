@@ -158,6 +158,7 @@ const WM_APP_POINT: u32 = WM_APP + 4;
 const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
+const WM_APP_TOGGLE_HUD: u32 = WM_APP + 8;
 
 pub fn mark_frame_shown() {
     HAS_FRAME.store(true, Ordering::Release);
@@ -167,6 +168,13 @@ pub fn mark_frame_shown() {
 /// Registers a callback invoked on `WM_SIZE` to wake the render thread immediately.
 pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
     *RESIZE_WAKE.lock().unwrap() = Some(cb);
+}
+
+/// Wakes the render thread immediately (e.g. after toggling fullscreen or display scale mode).
+pub fn wake_render() {
+    if let Some(cb) = RESIZE_WAKE.lock().unwrap().clone() {
+        cb();
+    }
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
@@ -334,6 +342,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         crate::toolbar::create(hwnd);
+        crate::hud::create(hwnd);
         place_picture(hwnd);
         set_title(hwnd, title);
         // A window popped out of another one opens only once it is connected,

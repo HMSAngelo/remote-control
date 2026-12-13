@@ -1257,10 +1257,18 @@ impl App {
 
             let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
             let form_open = self.vdisp_add_open && !at_limit;
+            let local_spec = crate::quality::local_vdisplay_spec();
             if form_open && !self.vdisp_form_init {
-                let (lw, lh, lhz) = vd
-                    .map(|v| (v.last_width, v.last_height, v.last_hz))
-                    .unwrap_or((crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ));
+                let (lw, lh, lhz) = match vd {
+                    Some(v)
+                        if !(v.last_width == crate::vdisplay::DEFAULT_WIDTH
+                            && v.last_height == crate::vdisplay::DEFAULT_HEIGHT
+                            && v.last_hz == crate::vdisplay::DEFAULT_HZ) =>
+                    {
+                        (v.last_width, v.last_height, v.last_hz)
+                    }
+                    _ => (local_spec.width, local_spec.height, local_spec.hz),
+                };
                 self.vdisp_w = lw.to_string();
                 self.vdisp_h = lh.to_string();
                 self.vdisp_hz = lhz.to_string();
@@ -1278,6 +1286,19 @@ impl App {
                     let parsed_hz = self.vdisp_hz.trim().parse::<u16>().ok();
 
                     set_vd_row(ui, tr("分辨率", "Size"), |ui| {
+                        let match_lbl = if is_en() {
+                            format!("Match screen ({}×{} · {}Hz)", local_spec.width, local_spec.height, local_spec.hz)
+                        } else {
+                            format!("匹配本机屏 ({}×{} · {}Hz)", local_spec.width, local_spec.height, local_spec.hz)
+                        };
+                        let match_on = parsed_w == Some(local_spec.width)
+                            && parsed_h == Some(local_spec.height)
+                            && parsed_hz == Some(local_spec.hz);
+                        if set_chip(ui, &match_lbl, match_on).clicked() {
+                            self.vdisp_w = local_spec.width.to_string();
+                            self.vdisp_h = local_spec.height.to_string();
+                            self.vdisp_hz = local_spec.hz.to_string();
+                        }
                         for &(pw, ph, label) in &[
                             (1280u16, 720u16, "1280×720"),
                             (1920, 1080, "1920×1080"),

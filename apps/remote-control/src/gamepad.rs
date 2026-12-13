@@ -1,28 +1,44 @@
-//! Virtual XInput gamepad host (ViGEmBus) and physical gamepad viewer (`gilrs`).
+//! Virtual XInput gamepad host (ViGEmBus) and ultra-low-latency physical gamepad viewer.
 //!
-//! Host side (`GamepadHost`): lazily connects to ViGEmBus on first active
-//! `GamepadState`, reconciles up to 4 virtual `Xbox360Wired` controllers against
-//! `active_mask`, forwards rumble notifications back over the control channel
-//! (throttled to ~30 Hz, with `(0, 0)` sent immediately), and unplugs all
-//! controllers on `release_all()` / `Drop`.
+//! Host side (`GamepadHost` + `GamepadHostThread`): runs on a dedicated
+//! `THREAD_PRIORITY_HIGHEST` OS thread completely decoupled from `SendInput`
+//! and window enumeration, consumes both zero-HOL-blocking `T_GAMEPAD` QUIC
+//! datagrams and sequenced reliable edge backups (`Msg::GamepadStateSeq`),
+//! enforces wrap-safe monotonic sequence ordering per slot, coalesces analog
+//! bursts while preserving every discrete button/mask transition, and forwards
+//! dual-motor rumble notifications back to the viewer.
 //!
-//! Viewer side (`GamepadViewer`): polls local physical gamepads via `gilrs` at
-//! ~125 Hz only while the viewer window is focused, normalizes axes/triggers
-//! with a ±5% stick deadzone, sends change-triggered `Msg::GamepadState`
-//! snapshots (0 traffic when idle), and plays incoming `Msg::GamepadRumble`
-//! feedback via force-feedback effects.
+//! Viewer side (`GamepadViewer`): polls local Windows XInput controllers via
+//! native `XInputGetState`/`XInputSetState` at **1000 Hz** (`1 ms` high-res
+//! waitable timer + `THREAD_PRIORITY_HIGHEST`) with raw hardware stick/trigger
+//! passthrough (zero double deadzone) and non-blocking rumble, falling back to
+//! `gilrs` automatically for non-XInput HID/DirectInput pads (DualSense,
+//! DualShock, Switch Pro). Sends every change immediately as a 19-byte QUIC
+//! unreliable datagram (`T_GAMEPAD`) when supported, plus a sequenced reliable
+//! backup on button/mask transitions so buttons never stick under packet loss.
 
+use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Repeat, Ticks};
 use gilrs::{Axis, Button, GamepadId, Gilrs};
+use iroh::endpoint::Connection;
+use rc_stream::wire::GamepadDatagram;
 use tokio::sync::mpsc;
 use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer,
+    THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
+};
+use windows::core::{PCWSTR, s, w};
 
 use crate::log;
 use crate::proto::{
@@ -37,6 +53,7 @@ pub const VIGEMBUS_INSTALLER_URL: &str =
     "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
 
 /// Symmetric stick deadzone (±5%).
+#[cfg(test)]
 pub const STICK_DEADZONE: f32 = 0.05;
 
 /// Minimum interval for strength changes while the motors are running (~60 Hz).
@@ -45,8 +62,194 @@ const RUMBLE_THROTTLE: Duration = Duration::from_millis(16);
 /// Re-emit sustained non-zero rumble before the viewer's 5 s effect expires.
 const RUMBLE_KEEPALIVE: Duration = Duration::from_secs(3);
 
-/// Viewer gamepad polling interval (~250 Hz).
-const POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Viewer active gamepad polling interval: 1000 Hz (`1 ms`) via high-res timer.
+const POLL_ACTIVE_US: i64 = 1_000;
+/// Viewer idle/unfocused polling interval (`16 ms`) to minimize CPU/battery wakeups.
+const POLL_IDLE_US: i64 = 16_000;
+/// Rest-zone noise filter for raw XInput sticks: ignores ±128 LSB micro-jitter
+/// only when a stick is within ±1024 of center, preserving 100% raw sensitivity
+/// for all real movements with zero double deadzone.
+const XINPUT_REST_ZONE: i32 = 1024;
+const XINPUT_REST_DELTA: i32 = 128;
+/// Tight deadzone used only for non-XInput `gilrs` fallback controllers.
+const GILRS_LIVE_DEADZONE: f32 = 0.015;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+/// Wrap-safe monotonic sequence comparison for per-slot gamepad packets.
+pub fn seq_is_newer(seq: u32, last: Option<u32>) -> bool {
+    match last {
+        None => true,
+        Some(prev) => (seq.wrapping_sub(prev) as i32) > 0,
+    }
+}
+
+/// Returns `true` when `next` represents a meaningful state change relative to
+/// `prev`, suppressing sub-0.4% center-rest potentiometer chatter on raw XInput
+/// sticks while letting every button/trigger/real deflection pass at 1000 Hz.
+pub fn xinput_state_changed(prev: Option<GamepadState>, next: GamepadState) -> bool {
+    let Some(p) = prev else { return true };
+    if p.slot != next.slot
+        || p.active_mask != next.active_mask
+        || p.buttons != next.buttons
+        || p.lt != next.lt
+        || p.rt != next.rt
+    {
+        return true;
+    }
+    let axis_changed = |a: i16, b: i16| -> bool {
+        if a == b {
+            return false;
+        }
+        let (ai, bi) = (i32::from(a), i32::from(b));
+        if ai.abs() < XINPUT_REST_ZONE && bi.abs() < XINPUT_REST_ZONE {
+            (ai - bi).abs() >= XINPUT_REST_DELTA
+        } else {
+            true
+        }
+    };
+    axis_changed(p.lx, next.lx)
+        || axis_changed(p.ly, next.ly)
+        || axis_changed(p.rx, next.rx)
+        || axis_changed(p.ry, next.ry)
+}
+
+fn boost_thread_priority() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+struct HighResPacer {
+    timer: Option<HANDLE>,
+}
+
+impl HighResPacer {
+    fn new() -> Self {
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+            .ok()
+        };
+        Self { timer }
+    }
+
+    fn wait_us(&self, us: i64) {
+        if let Some(h) = self.timer {
+            let due = -(us.max(250) * 10); // negative = relative time in 100 ns units
+            unsafe {
+                if SetWaitableTimer(h, &due, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(h, 100);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_micros(us.max(1_000) as u64));
+    }
+}
+
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        if let Some(h) = self.timer.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct RawXInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct RawXInputState {
+    packet_number: u32,
+    gamepad: RawXInputGamepad,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct RawXInputVibration {
+    left_motor_speed: u16,
+    right_motor_speed: u16,
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut RawXInputState) -> u32;
+type XInputSetStateFn = unsafe extern "system" fn(u32, *mut RawXInputVibration) -> u32;
+
+struct NativeXInput {
+    get_state: XInputGetStateFn,
+    set_state: XInputSetStateFn,
+}
+
+impl NativeXInput {
+    fn load() -> Option<Self> {
+        unsafe {
+            let lib = LoadLibraryW(w!("xinput1_4.dll"))
+                .or_else(|_| LoadLibraryW(w!("xinput9_1_0.dll")))
+                .ok()?;
+            let get_ptr = GetProcAddress(lib, s!("XInputGetState"))?;
+            let set_ptr = GetProcAddress(lib, s!("XInputSetState"))?;
+            Some(Self {
+                get_state: std::mem::transmute::<_, XInputGetStateFn>(get_ptr),
+                set_state: std::mem::transmute::<_, XInputSetStateFn>(set_ptr),
+            })
+        }
+    }
+
+    fn poll(&self, slot: u32) -> Option<RawXInputState> {
+        let mut st = RawXInputState::default();
+        if unsafe { (self.get_state)(slot, &mut st) } == 0 {
+            Some(st)
+        } else {
+            None
+        }
+    }
+
+    fn set_rumble(&self, slot: u32, large_motor: u8, small_motor: u8) {
+        let mut vib = RawXInputVibration {
+            left_motor_speed: u16::from(large_motor) * 257,
+            right_motor_speed: u16::from(small_motor) * 257,
+        };
+        unsafe {
+            let _ = (self.set_state)(slot, &mut vib);
+        }
+    }
+}
+
+/// Normalizes a stick axis for non-XInput `gilrs` live polling with a minimal
+/// deadzone (`GILRS_LIVE_DEADZONE`) so games keep crisp micro-aim responsiveness.
+fn normalize_axis_low_dz(raw: f32) -> i16 {
+    if !raw.is_finite() {
+        return 0;
+    }
+    let clamped = raw.clamp(-1.0, 1.0);
+    let abs = clamped.abs();
+    if abs < GILRS_LIVE_DEADZONE {
+        return 0;
+    }
+    let scaled = ((abs - GILRS_LIVE_DEADZONE) / (1.0 - GILRS_LIVE_DEADZONE)).clamp(0.0, 1.0);
+    let signed = scaled.copysign(clamped);
+    if signed >= 0.0 {
+        (signed * 32767.0).round().clamp(0.0, 32767.0) as i16
+    } else {
+        (signed * 32768.0).round().clamp(-32768.0, 0.0) as i16
+    }
+}
 
 /// Brief grace before unplugging virtual controllers on focus loss while sibling
 /// display windows exist, absorbing cross-process focus transitions.
@@ -262,6 +465,7 @@ fn launch_elevated_installer(exe_path: &std::path::Path) -> Result<()> {
 
 /// Normalizes a stick axis in `[-1.0, 1.0]` to XInput `i16` (`-32768..=32767`)
 /// with a symmetric ±5% deadzone and smooth rescaling outside the deadzone.
+#[cfg(test)]
 pub fn normalize_axis(raw: f32) -> i16 {
     if !raw.is_finite() {
         return 0;
@@ -549,10 +753,152 @@ impl Drop for GamepadHost {
 }
 
 // ---------------------------------------------------------------------------
-// Viewer-side physical gamepad poller (`gilrs`)
+// Dedicated high-priority host thread (`GamepadHostThread`)
 // ---------------------------------------------------------------------------
 
-/// Polls physical gamepads on the viewer and forwards changes as `Msg::GamepadState`.
+const MAX_PENDING_GAMEPAD_UPDATES: usize = 32;
+
+#[derive(Default)]
+struct GamepadHostMailbox {
+    queue: VecDeque<GamepadState>,
+    last_seq: [Option<u32>; MAX_GAMEPAD_SLOTS],
+    release_all: bool,
+    reset_notice: bool,
+    stop: bool,
+}
+
+impl GamepadHostMailbox {
+    /// Accepts a state update with optional monotonic sequence number.
+    /// Coalesces consecutive analog-only updates for the same slot while
+    /// preserving every discrete `buttons` / `active_mask` transition.
+    fn push(&mut self, seq: Option<u32>, state: GamepadState) -> bool {
+        let slot = usize::from(state.slot.min((MAX_GAMEPAD_SLOTS - 1) as u8));
+        if let Some(s) = seq {
+            if !seq_is_newer(s, self.last_seq[slot]) {
+                return false;
+            }
+            self.last_seq[slot] = Some(s);
+        }
+        // If the most recent queued update for this slot has identical discrete
+        // buttons and active_mask, overwrite it in-place so analog sticks never
+        // queue stale backlog behind ViGEmBus updates.
+        if let Some(existing) = self.queue.iter_mut().rev().find(|g| g.slot == state.slot)
+            && existing.buttons == state.buttons
+            && existing.active_mask == state.active_mask
+        {
+            *existing = state;
+            return true;
+        }
+        if self.queue.len() >= MAX_PENDING_GAMEPAD_UPDATES {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(state);
+        true
+    }
+
+    fn request_release_all(&mut self) {
+        self.queue.clear();
+        self.last_seq = [None; MAX_GAMEPAD_SLOTS];
+        self.release_all = true;
+    }
+}
+
+/// Runs `GamepadHost` on its own `THREAD_PRIORITY_HIGHEST` OS thread so ViGEmBus
+/// updates never stall behind `SendInput`, touch hover sleeps, or `winlist::enumerate`.
+pub struct GamepadHostThread {
+    shared: Arc<(Mutex<GamepadHostMailbox>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl GamepadHostThread {
+    pub fn spawn(rumble_tx: mpsc::UnboundedSender<Msg>) -> Result<Arc<Self>> {
+        let shared = Arc::new((Mutex::new(GamepadHostMailbox::default()), Condvar::new()));
+        let bg = shared.clone();
+        let handle = std::thread::Builder::new()
+            .name("gamepad-host".into())
+            .spawn(move || {
+                boost_thread_priority();
+                let mut host = GamepadHost::new(rumble_tx);
+                let (lock, cv) = &*bg;
+                loop {
+                    let (do_release, do_reset, batch, stop) = {
+                        let mut m = lock.lock().unwrap();
+                        while !m.stop && !m.release_all && !m.reset_notice && m.queue.is_empty() {
+                            m = cv.wait(m).unwrap();
+                        }
+                        let do_release = std::mem::take(&mut m.release_all);
+                        let do_reset = std::mem::take(&mut m.reset_notice);
+                        let batch: Vec<GamepadState> = m.queue.drain(..).collect();
+                        let stop = m.stop;
+                        (do_release, do_reset, batch, stop)
+                    };
+                    if do_reset {
+                        host.reset_driver_notice();
+                    }
+                    if do_release {
+                        host.release_all();
+                    }
+                    for state in batch {
+                        host.apply(state);
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                host.release_all();
+            })
+            .context("spawn gamepad-host thread")?;
+        Ok(Arc::new(Self {
+            shared,
+            thread: Mutex::new(Some(handle)),
+        }))
+    }
+
+    pub fn apply_seq(&self, seq: Option<u32>, state: GamepadState) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap();
+        if m.push(seq, state) {
+            cv.notify_one();
+        }
+    }
+
+    pub fn release_all(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap();
+        m.request_release_all();
+        cv.notify_one();
+    }
+
+    pub fn reset_driver_notice(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut m = lock.lock().unwrap();
+        m.reset_notice = true;
+        cv.notify_one();
+    }
+}
+
+impl Drop for GamepadHostThread {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut m = lock.lock().unwrap();
+            m.stop = true;
+            m.queue.clear();
+            cv.notify_all();
+        }
+        if let Some(h) = self.thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewer-side ultra-low-latency physical gamepad poller (XInput 1000Hz + gilrs fallback)
+// ---------------------------------------------------------------------------
+
+/// Polls physical gamepads on the viewer at 1000 Hz (native XInput fast-path
+/// with automatic `gilrs` fallback for non-XInput controllers) and forwards
+/// changes via QUIC unreliable datagrams + sequenced reliable edge backups.
 pub struct GamepadViewer {
     stop: Arc<AtomicBool>,
     rumble_tx: std::sync::mpsc::Sender<(u8, u8, u8)>,
@@ -560,8 +906,14 @@ pub struct GamepadViewer {
 }
 
 impl GamepadViewer {
-    /// Starts the background gamepad polling thread (~125 Hz, active only while `focused` and `host_ready` are true).
-    pub fn start(ctrl_tx: CtrlTx, focused: Arc<AtomicBool>, host_ready: Arc<AtomicBool>) -> Self {
+    /// Starts the background 1000 Hz gamepad polling thread.
+    pub fn start(
+        ctrl_tx: CtrlTx,
+        active_conn: Arc<Mutex<Connection>>,
+        focused: Arc<AtomicBool>,
+        host_ready: Arc<AtomicBool>,
+        dgram_ready: Arc<AtomicBool>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<(u8, u8, u8)>();
         let stop_bg = stop.clone();
@@ -569,7 +921,8 @@ impl GamepadViewer {
         let thread = std::thread::Builder::new()
             .name("gamepad-poll".into())
             .spawn(move || {
-                Self::poll_loop(ctrl_tx, focused, host_ready, stop_bg, rumble_rx);
+                boost_thread_priority();
+                Self::poll_loop(ctrl_tx, active_conn, focused, host_ready, dgram_ready, stop_bg, rumble_rx);
             })
             .ok();
 
@@ -592,60 +945,77 @@ impl GamepadViewer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll_loop(
         ctrl_tx: CtrlTx,
+        active_conn: Arc<Mutex<Connection>>,
         focused: Arc<AtomicBool>,
         host_ready: Arc<AtomicBool>,
+        dgram_ready: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         rumble_rx: std::sync::mpsc::Receiver<(u8, u8, u8)>,
     ) {
+        let xinput = NativeXInput::load();
+        if xinput.is_some() {
+            log!("gamepad-viewer: native XInput 1000 Hz fast-path active (raw hardware passthrough)");
+        }
         let mut gilrs = match Gilrs::new() {
-            Ok(g) => g,
+            Ok(g) => Some(g),
             Err(e) => {
-                log!("gamepad-viewer: gilrs init failed ({e}); physical gamepad forwarding disabled");
-                return;
+                log!("gamepad-viewer: gilrs fallback unavailable ({e})");
+                None
             }
         };
+        if xinput.is_none() && gilrs.is_none() {
+            log!("gamepad-viewer: no gamepad backend available; physical gamepad forwarding disabled");
+            return;
+        }
 
-        let mut slots: [Option<GamepadId>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
+        let pacer = HighResPacer::new();
+        let mut gilrs_slots: [Option<GamepadId>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
+        let mut xinput_connected = [false; MAX_GAMEPAD_SLOTS];
+        let mut xinput_pkt = [0u32; MAX_GAMEPAD_SLOTS];
+        let mut xinput_raw = [RawXInputGamepad::default(); MAX_GAMEPAD_SLOTS];
         let mut last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
+        let mut seq_counter = [0u32; MAX_GAMEPAD_SLOTS];
         let mut active_effects: [Option<Effect>; MAX_GAMEPAD_SLOTS] = [None, None, None, None];
         let mut sent_any_active = false;
         let mut focus_gate = FocusGate::default();
+        let mut poll_tick: u32 = 0;
+
+        let send_state = |slot_idx: usize,
+                          state: GamepadState,
+                          prev: Option<GamepadState>,
+                          seqs: &mut [u32; MAX_GAMEPAD_SLOTS]| {
+            let use_dgram = dgram_ready.load(Ordering::Acquire);
+            if !use_dgram {
+                let _ = ctrl_tx.send(Msg::GamepadState(state));
+                return;
+            }
+            seqs[slot_idx] = seqs[slot_idx].wrapping_add(1);
+            let seq = seqs[slot_idx];
+            let dgram = GamepadDatagram {
+                seq,
+                payload: state.to_bytes(),
+            }
+            .encode();
+            let dgram_ok = {
+                let conn = active_conn.lock().unwrap();
+                conn.send_datagram(Bytes::copy_from_slice(&dgram)).is_ok()
+            };
+            // Always send a sequenced reliable backup on discrete button/mask
+            // transitions (or if datagram send failed) so buttons can never stick
+            // under packet loss while analog motion stays 100% HOL-free.
+            let discrete_edge = prev.is_none_or(|p| {
+                p.buttons != state.buttons || p.active_mask != state.active_mask
+            });
+            if discrete_edge || !dgram_ok {
+                let _ = ctrl_tx.send(Msg::GamepadStateSeq { seq, state });
+            }
+        };
 
         while !stop.load(Ordering::Acquire) {
-            // Drain all pending gilrs events to keep internal state fresh.
-            while gilrs.next_event().is_some() {}
-
-            // 1. Remove disconnected gamepads from slots.
-            for slot_idx in 0..MAX_GAMEPAD_SLOTS {
-                if let Some(gid) = slots[slot_idx]
-                    && !gilrs.gamepad(gid).is_connected()
-                {
-                    log!("gamepad-viewer: slot {slot_idx} disconnected");
-                    slots[slot_idx] = None;
-                    last_sent[slot_idx] = None;
-                    active_effects[slot_idx] = None;
-                }
-            }
-
-            // 2. Assign newly connected gamepads to free slots.
-            let connected_ids: Vec<GamepadId> = gilrs
-                .gamepads()
-                .filter(|(_, gp)| gp.is_connected())
-                .map(|(id, _)| id)
-                .collect();
-            for gid in connected_ids {
-                if slots.contains(&Some(gid)) {
-                    continue;
-                }
-                if let Some(free_idx) = slots.iter().position(|s| s.is_none()) {
-                    let name = gilrs.gamepad(gid).name().to_string();
-                    log!("gamepad-viewer: assigned '{name}' to slot {free_idx}");
-                    slots[free_idx] = Some(gid);
-                }
-            }
-
+            poll_tick = poll_tick.wrapping_add(1);
             let (is_focused, has_siblings, resync_epoch) = crate::window::gamepad_focus_state(&focused);
             let decision = focus_gate.step(
                 is_focused,
@@ -656,40 +1026,152 @@ impl GamepadViewer {
             );
             let allow_rumble = matches!(decision, FocusDecision::Forward { .. });
 
-            // 3. Process incoming rumble commands.
+            // 1. Poll native XInput slots (0..4). Poll disconnected slots at ~16 Hz
+            // to avoid XInputGetState overhead on empty ports while keeping
+            // connected controllers at full 1000 Hz!
+            let probe_empty = (poll_tick & 63) == 1;
+            let mut xinput_mask = 0u8;
+            if let Some(xi) = &xinput {
+                for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                    if !xinput_connected[slot_idx] && !probe_empty {
+                        continue;
+                    }
+                    match xi.poll(slot_idx as u32) {
+                        Some(st) => {
+                            if !xinput_connected[slot_idx] {
+                                log!("gamepad-viewer: native XInput controller connected on slot {slot_idx}");
+                                xinput_connected[slot_idx] = true;
+                                xinput_pkt[slot_idx] = st.packet_number.wrapping_sub(1);
+                            }
+                            if st.packet_number != xinput_pkt[slot_idx] || last_sent[slot_idx].is_none() {
+                                xinput_pkt[slot_idx] = st.packet_number;
+                                xinput_raw[slot_idx] = st.gamepad;
+                            }
+                            xinput_mask |= 1u8 << slot_idx;
+                        }
+                        None => {
+                            if xinput_connected[slot_idx] {
+                                log!("gamepad-viewer: native XInput slot {slot_idx} disconnected");
+                                xinput_connected[slot_idx] = false;
+                                last_sent[slot_idx] = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Poll gilrs fallback for non-XInput pads (DualSense, Switch Pro, DirectInput)
+            // when native XInput is not occupying all slots.
+            let mut gilrs_mask = 0u8;
+            if let Some(g) = gilrs.as_mut() {
+                // Drain gilrs events at 1000 Hz when a gilrs pad is active, or ~60 Hz when checking for hotplug.
+                let any_gilrs = gilrs_slots.iter().any(Option::is_some);
+                if any_gilrs || (poll_tick & 15) == 0 {
+                    while g.next_event().is_some() {}
+                    for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                        if xinput_connected[slot_idx] {
+                            gilrs_slots[slot_idx] = None;
+                            active_effects[slot_idx] = None;
+                            continue;
+                        }
+                        if let Some(gid) = gilrs_slots[slot_idx]
+                            && !g.gamepad(gid).is_connected()
+                        {
+                            log!("gamepad-viewer: gilrs slot {slot_idx} disconnected");
+                            gilrs_slots[slot_idx] = None;
+                            last_sent[slot_idx] = None;
+                            active_effects[slot_idx] = None;
+                        }
+                    }
+                    let connected_ids: Vec<GamepadId> = g
+                        .gamepads()
+                        .filter(|(_, gp)| {
+                            if !gp.is_connected() {
+                                return false;
+                            }
+                            // Avoid double-claiming XInput controllers already polled natively.
+                            if xinput_mask != 0 {
+                                let name = gp.name();
+                                if name.contains("XInput") || name.contains("Xbox") {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
+                    for gid in connected_ids {
+                        if gilrs_slots.contains(&Some(gid)) {
+                            continue;
+                        }
+                        if let Some(free_idx) = (0..MAX_GAMEPAD_SLOTS)
+                            .find(|&i| !xinput_connected[i] && gilrs_slots[i].is_none())
+                        {
+                            let name = g.gamepad(gid).name().to_string();
+                            log!("gamepad-viewer: assigned gilrs '{name}' to slot {free_idx}");
+                            gilrs_slots[free_idx] = Some(gid);
+                        }
+                    }
+                }
+                for (i, s) in gilrs_slots.iter().enumerate() {
+                    if s.is_some() && !xinput_connected[i] {
+                        gilrs_mask |= 1u8 << i;
+                    }
+                }
+            }
+
+            // 3. Process incoming rumble commands (instant non-blocking XInputSetState when native).
             while let Ok((slot, large_motor, small_motor)) = rumble_rx.try_recv() {
                 let idx = slot as usize;
                 if idx >= MAX_GAMEPAD_SLOTS {
                     continue;
                 }
-                // Stop previous effect on this slot.
-                active_effects[idx] = None;
-                if !allow_rumble || (large_motor == 0 && small_motor == 0) {
+                let (lm, sm) = if allow_rumble { (large_motor, small_motor) } else { (0, 0) };
+                if xinput_connected[idx]
+                    && let Some(xi) = &xinput
+                {
+                    xi.set_rumble(idx as u32, lm, sm);
                     continue;
                 }
-                if let Some(gid) = slots[idx]
-                    && gilrs.gamepad(gid).is_ff_supported()
+                active_effects[idx] = None;
+                if lm == 0 && sm == 0 {
+                    continue;
+                }
+                if let Some(g) = gilrs.as_mut()
+                    && let Some(gid) = gilrs_slots[idx]
+                    && g.gamepad(gid).is_ff_supported()
                 {
-                    active_effects[idx] = start_rumble_effect(&mut gilrs, gid, large_motor, small_motor);
+                    active_effects[idx] = start_rumble_effect(g, gid, lm, sm);
                 }
             }
 
             // 4. Gate forwarding on window-group focus and host gamepad capability.
             match decision {
                 FocusDecision::Release => {
+                    if let Some(xi) = &xinput {
+                        for i in 0..MAX_GAMEPAD_SLOTS {
+                            if xinput_connected[i] {
+                                xi.set_rumble(i as u32, 0, 0);
+                            }
+                        }
+                    }
                     for eff in &mut active_effects {
                         *eff = None;
                     }
                     if sent_any_active {
-                        let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
+                        send_state(0, GamepadState::default(), last_sent[0], &mut seq_counter);
                         last_sent = [None; MAX_GAMEPAD_SLOTS];
                         sent_any_active = false;
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    pacer.wait_us(POLL_IDLE_US);
                     continue;
                 }
-                FocusDecision::Hold | FocusDecision::Idle => {
-                    std::thread::sleep(POLL_INTERVAL);
+                FocusDecision::Hold => {
+                    pacer.wait_us(POLL_ACTIVE_US);
+                    continue;
+                }
+                FocusDecision::Idle => {
+                    pacer.wait_us(POLL_IDLE_US);
                     continue;
                 }
                 FocusDecision::Forward { force_resync } => {
@@ -699,41 +1181,63 @@ impl GamepadViewer {
                 }
             }
 
-            // 5. Compute active_mask and emit change-triggered state snapshots.
-            let mut active_mask = 0u8;
-            for (i, s) in slots.iter().enumerate() {
-                if s.is_some() {
-                    active_mask |= 1u8 << i;
-                }
-            }
-
+            // 5. Emit change-triggered state snapshots at up to 1000 Hz.
+            let active_mask = xinput_mask | gilrs_mask;
             if active_mask == 0 {
                 if sent_any_active {
-                    let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
+                    send_state(0, GamepadState::default(), last_sent[0], &mut seq_counter);
                     last_sent = [None; MAX_GAMEPAD_SLOTS];
                     sent_any_active = false;
                 }
-            } else {
-                for slot_idx in 0..MAX_GAMEPAD_SLOTS {
-                    let Some(gid) = slots[slot_idx] else {
-                        continue;
+                pacer.wait_us(POLL_IDLE_US);
+                continue;
+            }
+
+            for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                if xinput_connected[slot_idx] {
+                    let g = xinput_raw[slot_idx];
+                    let state = GamepadState {
+                        slot: slot_idx as u8,
+                        active_mask,
+                        buttons: g.buttons,
+                        lt: g.left_trigger,
+                        rt: g.right_trigger,
+                        lx: g.thumb_lx,
+                        ly: g.thumb_ly,
+                        rx: g.thumb_rx,
+                        ry: g.thumb_ry,
                     };
-                    let state = read_gamepad_state(&gilrs.gamepad(gid), slot_idx as u8, active_mask);
+                    if xinput_state_changed(last_sent[slot_idx], state) {
+                        send_state(slot_idx, state, last_sent[slot_idx], &mut seq_counter);
+                        last_sent[slot_idx] = Some(state);
+                        sent_any_active = true;
+                    }
+                } else if let Some(gid) = gilrs_slots[slot_idx]
+                    && let Some(g) = gilrs.as_ref()
+                {
+                    let state = read_gamepad_state_low_dz(&g.gamepad(gid), slot_idx as u8, active_mask);
                     if last_sent[slot_idx] != Some(state) {
-                        let _ = ctrl_tx.send(Msg::GamepadState(state));
+                        send_state(slot_idx, state, last_sent[slot_idx], &mut seq_counter);
                         last_sent[slot_idx] = Some(state);
                         sent_any_active = true;
                     }
                 }
             }
 
-            std::thread::sleep(POLL_INTERVAL);
+            pacer.wait_us(POLL_ACTIVE_US);
         }
 
         // Clean shutdown: stop rumble and clear any active virtual controllers on host.
+        if let Some(xi) = &xinput {
+            for i in 0..MAX_GAMEPAD_SLOTS {
+                if xinput_connected[i] {
+                    xi.set_rumble(i as u32, 0, 0);
+                }
+            }
+        }
         drop(active_effects);
         if sent_any_active {
-            let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
+            send_state(0, GamepadState::default(), last_sent[0], &mut seq_counter);
         }
     }
 }
@@ -744,7 +1248,7 @@ impl Drop for GamepadViewer {
     }
 }
 
-fn read_gamepad_state(gp: &gilrs::Gamepad<'_>, slot: u8, active_mask: u8) -> GamepadState {
+fn read_gamepad_state_low_dz(gp: &gilrs::Gamepad<'_>, slot: u8, active_mask: u8) -> GamepadState {
     let buttons = buttons_from_iter(
         MAPPED_BUTTONS
             .iter()
@@ -775,10 +1279,10 @@ fn read_gamepad_state(gp: &gilrs::Gamepad<'_>, slot: u8, active_mask: u8) -> Gam
         buttons,
         lt: normalize_trigger(lt_raw),
         rt: normalize_trigger(rt_raw),
-        lx: normalize_axis(gp.value(Axis::LeftStickX)),
-        ly: normalize_axis(gp.value(Axis::LeftStickY)),
-        rx: normalize_axis(gp.value(Axis::RightStickX)),
-        ry: normalize_axis(gp.value(Axis::RightStickY)),
+        lx: normalize_axis_low_dz(gp.value(Axis::LeftStickX)),
+        ly: normalize_axis_low_dz(gp.value(Axis::LeftStickY)),
+        rx: normalize_axis_low_dz(gp.value(Axis::RightStickX)),
+        ry: normalize_axis_low_dz(gp.value(Axis::RightStickY)),
     }
 }
 
@@ -1139,5 +1643,51 @@ mod tests {
         // Single-window mode (no siblings) releases immediately with zero grace.
         assert_eq!(gate.step(true, true, false, 1, t6), FocusDecision::Forward { force_resync: false });
         assert_eq!(gate.step(false, true, false, 1, t6), FocusDecision::Release);
+    }
+
+    #[test]
+    fn mailbox_orders_seq_coalesces_analog_and_preserves_button_edges() {
+        assert!(seq_is_newer(1, None));
+        assert!(seq_is_newer(2, Some(1)));
+        assert!(!seq_is_newer(2, Some(2)));
+        assert!(!seq_is_newer(1, Some(2)));
+        // Wrap-around across u32::MAX -> 0
+        assert!(seq_is_newer(0, Some(u32::MAX)));
+        assert!(!seq_is_newer(u32::MAX, Some(0)));
+
+        let mut mb = GamepadHostMailbox::default();
+        let s1 = GamepadState { slot: 0, active_mask: 1, buttons: GP_A, lx: 1000, ..Default::default() };
+        let s2 = GamepadState { slot: 0, active_mask: 1, buttons: GP_A, lx: 5000, ..Default::default() };
+        let s3 = GamepadState { slot: 0, active_mask: 1, buttons: 0, lx: 5000, ..Default::default() };
+
+        assert!(mb.push(Some(10), s1));
+        // Duplicate / older reliable backup is rejected.
+        assert!(!mb.push(Some(10), s1));
+        assert!(!mb.push(Some(9), s1));
+        // Analog-only update coalesces onto s1 (no stale stick backlog).
+        assert!(mb.push(Some(11), s2));
+        assert_eq!(mb.queue.len(), 1);
+        assert_eq!(mb.queue[0].lx, 5000);
+        // Button release transition is preserved as a separate event (never swallowed!).
+        assert!(mb.push(Some(12), s3));
+        assert_eq!(mb.queue.len(), 2);
+        assert_eq!(mb.queue[0].buttons, GP_A);
+        assert_eq!(mb.queue[1].buttons, 0);
+    }
+
+    #[test]
+    fn xinput_rest_filter_suppresses_center_chatter_without_adding_deadzone() {
+        let base = GamepadState { slot: 0, active_mask: 1, lx: 100, ..Default::default() };
+        // Tiny ±50 LSB jitter inside rest zone is suppressed.
+        let jitter = GamepadState { lx: 150, ..base };
+        assert!(!xinput_state_changed(Some(base), jitter));
+        // Real small deflection (>= 128 LSB) passes immediately without a 5% deadzone!
+        let small_move = GamepadState { lx: 300, ..base };
+        assert!(xinput_state_changed(Some(base), small_move));
+        // Outside rest zone, even 1 LSB change passes immediately.
+        let aimed = GamepadState { lx: 2000, ..base };
+        assert!(xinput_state_changed(Some(aimed), GamepadState { lx: 2001, ..base }));
+        // Button edges always pass immediately.
+        assert!(xinput_state_changed(Some(base), GamepadState { buttons: GP_A, ..base }));
     }
 }

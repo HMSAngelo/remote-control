@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rc.android.model.VideoScaleMode
 import com.rc.android.video.GlVideoSurfaceView
 import com.rc.android.video.GlVideoTextureView
 
@@ -31,6 +32,7 @@ fun VideoSurface(
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     modifier: Modifier = Modifier,
+    scaleMode: VideoScaleMode = VideoScaleMode.Fit,
     zoomScale: Float = 1f,
     panX: Float = 0f,
     panY: Float = 0f,
@@ -75,6 +77,7 @@ fun VideoSurface(
                     view.updateRenderParams(
                         streamW = streamWidth,
                         streamH = streamHeight,
+                        scaleMode = scaleMode,
                         zoom = zoomScale,
                         px = panX,
                         py = panY,
@@ -91,6 +94,7 @@ fun VideoSurface(
                 view.updateRenderParams(
                     streamW = streamWidth,
                     streamH = streamHeight,
+                    scaleMode = scaleMode,
                     zoom = zoomScale,
                     px = panX,
                     py = panY,

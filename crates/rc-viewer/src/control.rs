@@ -15,6 +15,7 @@ pub fn is_common_input(m: &Msg) -> bool {
             | Msg::Key { .. }
             | Msg::TextInput { .. }
             | Msg::GamepadState(_)
+            | Msg::GamepadStateSeq { .. }
     )
 }
 

@@ -654,6 +654,10 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_field = None;
             window::request_remote_windows(false);
         }
+        MonAction::CreateFollowDirect => {
+            st.mon_preset = MonPreset::Follow;
+            submit_mon_create(st);
+        }
         MonAction::OpenCreate => {
             st.mon_view = MonView::Create;
             st.mon_field = None;
@@ -727,6 +731,9 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
                 return None;
             }
             window::toggle_remember_vdisplays();
+        }
+        MonAction::ToggleHud => {
+            crate::hud::toggle();
         }
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;

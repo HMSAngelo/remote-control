@@ -862,6 +862,27 @@ async fn stream(
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
     let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone(), sh.output.clone());
+    #[cfg(windows)]
+    let gamepad_host = if shared_services && !read_only {
+        match crate::gamepad::GamepadHostThread::spawn(wtx.clone()) {
+            Ok(gp) => {
+                let gp_dgram = gp.clone();
+                tx.set_gamepad_sink(Arc::new(move |seq, payload| {
+                    gp_dgram.apply_seq(Some(seq), crate::proto::GamepadState::from_bytes(&payload));
+                }));
+                Some(gp)
+            }
+            Err(e) => {
+                log!("gamepad: failed to spawn dedicated host thread: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let gamepad_host: Option<Arc<()>> = None;
+    let gamepad_dgram_supported = cfg!(windows) && gamepad_host.is_some();
     let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Msg)>();
     let _ = send.set_priority(100);
     {
@@ -879,7 +900,10 @@ async fn stream(
                 if let Msg::Monitors { list, .. } = &m
                     && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
                 { continue; }
-                if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = cfg!(windows) && !read_only; }
+                if let Msg::Info { streaming, .. } = &mut m {
+                    streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    streaming.gamepad_dgram_supported = gamepad_dgram_supported;
+                }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
                 }
@@ -1049,6 +1073,7 @@ async fn stream(
         &sampled,
         clip.as_deref(),
         audio_host.as_ref(),
+        gamepad_host.as_ref(),
         shared_services,
         vdisplay.as_ref(),
         &privacy,
@@ -1089,6 +1114,9 @@ async fn stream(
     }
     if let Some(audio_host) = audio_host {
         let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
+    }
+    if let Some(gp) = gamepad_host {
+        let _ = tokio::task::spawn_blocking(move || drop(gp)).await;
     }
     sh.stop.store(true, Ordering::Relaxed);
     sh.wake_win_watch();
@@ -1356,8 +1384,6 @@ enum InjectCmd {
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
     ReleaseAll { display: DisplayRect },
-    Gamepad(crate::proto::GamepadState),
-    GamepadResetNotice,
     Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
@@ -1384,6 +1410,10 @@ async fn control_loop(
     sampled: &mpsc::UnboundedSender<(u64, Msg)>,
     clip: Option<&ClipSync>,
     audio_host: Option<&AudioHost>,
+    #[cfg(windows)]
+    gamepad_host: Option<&Arc<crate::gamepad::GamepadHostThread>>,
+    #[cfg(not(windows))]
+    gamepad_host: Option<&Arc<()>>,
     shared_services: bool,
     vdisplay: Option<&VirtualDisplayManager>,
     privacy: &crate::privacy::PrivacyController,
@@ -1402,11 +1432,9 @@ async fn control_loop(
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
-    let wtx_gamepad = wtx.clone();
     let touch_output = sh.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
-        let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         let touch_ready = |display| !touch_output.stop.load(Ordering::Relaxed)
@@ -1506,13 +1534,6 @@ async fn control_loop(
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
                     inj.release_all();
-                    if let Some(gp) = &mut gamepad_host { gp.release_all(); }
-                }
-                InjectCmd::Gamepad(g) => {
-                    if let Some(gp) = &mut gamepad_host { gp.apply(g); }
-                }
-                InjectCmd::GamepadResetNotice => {
-                    if let Some(gp) = &mut gamepad_host { gp.reset_driver_notice(); }
                 }
                 InjectCmd::Cursor { display, reply } => {
                     inj.set_display(display);
@@ -1521,7 +1542,6 @@ async fn control_loop(
             }
         }
         inj.release_all();
-        if let Some(gp) = &mut gamepad_host { gp.release_all(); }
     })?;
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
@@ -1569,6 +1589,10 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Drop { release_all: true }) {
                     log!("stale input (>2 s late): dropping buffered events and releasing held keys");
                     let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
+                    #[cfg(windows)]
+                    if let Some(gp) = gamepad_host {
+                        gp.release_all();
+                    }
                 }
             }
             Msg::TouchFrame(frame) if !read_only => {
@@ -1628,12 +1652,30 @@ async fn control_loop(
             }
             Msg::GamepadState(g) => {
                 if shared_services && !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = inj_tx.send(InjectCmd::Gamepad(g));
+                    #[cfg(windows)]
+                    if let Some(gp) = gamepad_host {
+                        gp.apply_seq(None, g);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = (g, gamepad_host);
+                }
+            }
+            Msg::GamepadStateSeq { seq, state } => {
+                if shared_services && !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    #[cfg(windows)]
+                    if let Some(gp) = gamepad_host {
+                        gp.apply_seq(Some(seq), state);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = (seq, state, gamepad_host);
                 }
             }
             Msg::GamepadDriverInstall if shared_services => {
                 if crate::gamepad::driver_installed() {
-                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                    #[cfg(windows)]
+                    if let Some(gp) = gamepad_host {
+                        gp.reset_driver_notice();
+                    }
                     let _ = wtx.send(Msg::GamepadDriverStatus {
                         status: crate::proto::GDRIVER_INSTALLED,
                         error: String::new(),
@@ -1649,11 +1691,15 @@ async fn control_loop(
                         error: String::new(),
                     });
                     let wtx_clone = wtx.clone();
-                    let inj_tx_clone = inj_tx.clone();
+                    #[cfg(windows)]
+                    let gp_clone = gamepad_host.cloned();
                     tokio::spawn(async move {
                         match crate::gamepad::install_driver().await {
                             Ok(()) => {
-                                let _ = inj_tx_clone.send(InjectCmd::GamepadResetNotice);
+                                #[cfg(windows)]
+                                if let Some(gp) = gp_clone {
+                                    gp.reset_driver_notice();
+                                }
                                 let _ = wtx_clone.send(Msg::GamepadDriverStatus {
                                     status: crate::proto::GDRIVER_INSTALLED,
                                     error: String::new(),
@@ -1967,6 +2013,10 @@ async fn control_loop(
             }
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
+                #[cfg(windows)]
+                if let Some(gp) = gamepad_host {
+                    gp.release_all();
+                }
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
                 let _ = inj_tx.send(InjectCmd::CancelTouch);

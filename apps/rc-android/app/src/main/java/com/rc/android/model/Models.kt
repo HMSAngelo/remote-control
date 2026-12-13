@@ -22,6 +22,21 @@ enum class TouchMode(val prefValue: String) {
     }
 }
 
+enum class VideoScaleMode(val prefValue: String) {
+    Fit("fit"),
+    Fill("fill"),
+    Stretch("stretch"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): VideoScaleMode = when (raw) {
+            "fill" -> Fill
+            "stretch" -> Stretch
+            else -> Fit
+        }
+    }
+}
+
 enum class FullscreenOrientation(val prefValue: String) {
     Auto("auto"),
     Landscape("landscape"),
@@ -272,15 +287,17 @@ data class HostCursor(
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
-    /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
+    /** 0 = 自动, 30 / 60 / 90 / 120 / 144 / 240 */
     val fpsPreset: Int = 0,
-    /** 0 = 自动, 5 / 10 / 20 / 40 / 80 Mbps */
+    /** 0 = 自动, 5 / 10 / 20 / 40 / 80 / 120 / 150 Mbps */
     val mbpsPreset: Int = 0,
     /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
     val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
     val relayOnly: Boolean = false,
-    /** 全屏界面常驻显示实时帧率与延迟角标 */
+    /** 全屏画面缩放模式：适应 / 铺满裁切 / 拉伸全屏 */
+    val scaleMode: VideoScaleMode = VideoScaleMode.Fit,
+    /** 全屏界面常驻显示实时性能悬浮窗 */
     val showStatsHud: Boolean = false,
 )
 
@@ -347,7 +364,33 @@ fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneD
     val long = maxOf(screenW, screenH)
     val short = minOf(screenW, screenH)
     val (w, h) = if (long >= 640 && short >= 480) {
-        (long.coerceIn(1280, 3840) and 1.inv()) to (short.coerceIn(720, 2160) and 1.inv())
+        var lf = long.toDouble()
+        var sf = short.toDouble()
+        // Scale down proportionally when either side exceeds SudoVDA bounds (3840x2160).
+        if (lf > 3840.0 || sf > 2160.0) {
+            val k = minOf(3840.0 / lf, 2160.0 / sf)
+            lf *= k
+            sf *= k
+        }
+        // Scale up proportionally when either side is below minimum bounds (1280x720).
+        if (lf < 1280.0 || sf < 720.0) {
+            val k = maxOf(1280.0 / lf, 720.0 / sf)
+            lf *= k
+            sf *= k
+            if (lf > 3840.0 || sf > 2160.0) {
+                val dk = minOf(3840.0 / lf, 2160.0 / sf)
+                lf *= dk
+                sf *= dk
+            }
+        }
+        val even = { v: Double, lo: Int, hi: Int ->
+            (((v / 2.0).toInt() * 2).coerceIn(lo, hi))
+        }
+        val roundEven = { v: Double, lo: Int, hi: Int ->
+            val r = (kotlin.math.round(v / 2.0).toInt() * 2).coerceIn(lo, hi)
+            if (r in lo..hi) r else even(v, lo, hi)
+        }
+        roundEven(lf, 1280, 3840) to roundEven(sf, 720, 2160)
     } else {
         1920 to 1080
     }
@@ -498,9 +541,9 @@ data class RcUiState(
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
         hostMac = false,
-        // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
+        // Keep user's global preferences (touchMode, fullscreenOrientation, scaleMode, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
-        quality = QualityPrefs(showStatsHud = quality.showStatsHud),
+        quality = QualityPrefs(scaleMode = quality.scaleMode, showStatsHud = quality.showStatsHud),
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,

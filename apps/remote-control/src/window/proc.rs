@@ -17,12 +17,12 @@ use crate::{proto::Msg, theme};
 
 use super::{
     HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
-    WM_APP_LOCK_KEYS, WM_APP_POINT, WM_APP_RELEASE, active, bump_gamepad_resync, button, captured,
-    caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
-    hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
-    mouse_move, picture, place_picture, refresh_cursor, release, release_mouse_capture,
-    release_on_focus_loss, releasing_capture, remove_hook, save_current_window_pref, send, set_cursor,
-    set_focused, should_release_mouse_capture, sync_lock_keys, toggle_fullscreen_on_ui,
+    WM_APP_LOCK_KEYS, WM_APP_POINT, WM_APP_RELEASE, WM_APP_TOGGLE_HUD, active, bump_gamepad_resync, button,
+    captured, caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen,
+    game_mouse, hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending,
+    mouse_down_outside_picture, mouse_move, picture, place_picture, refresh_cursor, release,
+    release_mouse_capture, release_on_focus_loss, releasing_capture, remove_hook, save_current_window_pref,
+    send, set_cursor, set_focused, should_release_mouse_capture, sync_lock_keys, toggle_fullscreen_on_ui,
 };
 
 #[cfg(feature = "preview")]
@@ -265,12 +265,15 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
 /// The frame Windows keeps around the window (which a maximised window
 /// pushes off the screen): none at the top, where the title bar is client area.
 fn calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if fullscreen() {
+        return LRESULT(0);
+    }
     unsafe {
         let p = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
         let (top, left) = (p.rgrc[0].top, p.rgrc[0].left);
         let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
         p.rgrc[0].top = top;
-        if IsZoomed(hwnd).as_bool() && !fullscreen() {
+        if IsZoomed(hwnd).as_bool() {
             p.rgrc[0].top += p.rgrc[0].left - left;
         }
         r
@@ -402,6 +405,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             }
         }
         WM_APP_RELEASE => release(),
+        WM_APP_TOGGLE_HUD => {
+            crate::hud::toggle();
+        }
         WM_APP_POINT => {
             hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
             return LRESULT(0);
@@ -415,6 +421,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             place_picture(hwnd);
             invalidate_caption(hwnd);
             crate::toolbar::follow();
+            crate::hud::follow();
             crate::quality::follow_window(hwnd);
             let cb = RESIZE_WAKE.lock().unwrap().clone();
             if let Some(f) = cb {
@@ -425,11 +432,13 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
         WM_MOVE => {
             game_mouse::stop("window move");
             crate::toolbar::follow();
+            crate::hud::follow();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DISPLAYCHANGE => {
             game_mouse::stop("display change");
+            crate::hud::follow();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -462,10 +471,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             place_picture(hwnd);
             invalidate_caption(hwnd);
             crate::toolbar::refresh();
+            crate::hud::follow();
             crate::quality::follow_window(hwnd);
         }
         WM_DESTROY => {
             game_mouse::reset("window closed");
+            crate::hud::destroy();
             set_focused(false);
             save_current_window_pref(hwnd);
             clear_window_props(hwnd);

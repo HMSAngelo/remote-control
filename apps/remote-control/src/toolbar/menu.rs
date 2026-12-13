@@ -80,6 +80,13 @@ pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
                 .map(|&v| (Chip::Mbps(v), if v == 0 { auto.into() } else { format!("{v}M") }))
                 .collect(),
         ),
+        (
+            tr("缩放", "Scaling"),
+            quality::SCALE_MODES
+                .iter()
+                .map(|&s| (Chip::Scale(s), s.label().to_string()))
+                .collect(),
+        ),
     ];
     // Only when both computers can (YUV 4:4:4: HEVC on the graphics cards of both).
     if matches!(quality::streaming(), Some((_, s)) if s.can444) {

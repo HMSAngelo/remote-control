@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,7 +24,7 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
+        CLOSE_STOPPED, CursorImage, GamepadState, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
         HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
@@ -229,6 +229,9 @@ pub struct ActiveSession {
     suppress_display_save: AtomicBool,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     start_instant: Instant,
+    gamepad_dgram_supported: Arc<AtomicBool>,
+    gamepad_seq: [AtomicU32; 4],
+    gamepad_last_edge: Mutex<[Option<(u16, u8)>; 4]>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -281,6 +284,7 @@ impl ActiveSession {
         let away = Arc::new(watch::channel(is_away).0);
         let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
+        let gamepad_dgram_supported = Arc::new(AtomicBool::new(false));
         let initial_display = Arc::new(Mutex::new(display_override.map(|id| InitialDisplay {
             id,
             reported: false,
@@ -311,6 +315,7 @@ impl ActiveSession {
             cancel.clone(),
             conn_slot.clone(),
             ep_slot.clone(),
+            gamepad_dgram_supported.clone(),
             net_change.clone(),
             cb,
             token,
@@ -340,6 +345,9 @@ impl ActiveSession {
             suppress_display_save: AtomicBool::new(false),
             audio_runtime,
             start_instant,
+            gamepad_dgram_supported,
+            gamepad_seq: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            gamepad_last_edge: Mutex::new([None; 4]),
             task,
         }
     }
@@ -435,6 +443,44 @@ impl ActiveSession {
         let ms = self.start_instant.elapsed().as_millis() as u32;
         let _ = self.ctrl_tx.send(Msg::InputTick { ms });
         let _ = self.ctrl_tx.send(msg);
+    }
+
+    /// Low-latency gamepad transport: sends a 19-byte QUIC unreliable datagram
+    /// directly when the host supports `INFO_GAMEPAD_DGRAM_SUPPORTED`, paired
+    /// with a reliable `Msg::GamepadStateSeq` backup on button or active-mask
+    /// transitions so presses/releases are never lost under packet loss.
+    pub fn send_gamepad(&self, state: GamepadState) {
+        if self.initial_display.lock().unwrap().is_some() {
+            return;
+        }
+        let slot_idx = (state.slot as usize).min(3);
+        let discrete_edge = {
+            let mut edges = self.gamepad_last_edge.lock().unwrap();
+            let prev = edges[slot_idx];
+            let cur = (state.buttons, state.active_mask);
+            edges[slot_idx] = Some(cur);
+            prev != Some(cur)
+        };
+        if self.gamepad_dgram_supported.load(Ordering::Acquire)
+            && let Some(conn) = self.conn.lock().unwrap().clone()
+        {
+            let seq = self.gamepad_seq[slot_idx]
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            let pkt = rc_stream::wire::GamepadDatagram {
+                seq,
+                payload: state.to_bytes(),
+            }
+            .encode();
+            let dgram_ok = conn.send_datagram(bytes::Bytes::copy_from_slice(&pkt)).is_ok();
+            if discrete_edge || !dgram_ok {
+                let ms = self.start_instant.elapsed().as_millis() as u32;
+                let _ = self.ctrl_tx.send(Msg::InputTick { ms });
+                let _ = self.ctrl_tx.send(Msg::GamepadStateSeq { seq, state });
+            }
+            return;
+        }
+        self.send_input(Msg::GamepadState(state));
     }
 
     pub fn close(self) {
@@ -1167,6 +1213,7 @@ async fn run_session(
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
+    gamepad_dgram_supported: Arc<AtomicBool>,
     net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
     token: u64,
@@ -1403,6 +1450,7 @@ async fn run_session(
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
                 cb.on_touch_capability(token, false);
+                gamepad_dgram_supported.store(false, Ordering::Release);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
@@ -1507,6 +1555,7 @@ async fn run_session(
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     touch_supported = s.multi_touch_supported;
+                    gamepad_dgram_supported.store(s.gamepad_dgram_supported, Ordering::Release);
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
@@ -1713,6 +1762,7 @@ async fn run_session(
         }
 
         if let Some(why) = lost {
+            gamepad_dgram_supported.store(false, Ordering::Release);
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
@@ -1756,6 +1806,7 @@ async fn run_session(
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
         conn = new_conn;
+        gamepad_dgram_supported.store(false, Ordering::Release);
         *conn_slot.lock().unwrap() = Some(conn.clone());
         *ep_slot.lock().unwrap() = line.own_ep();
         seen_dpi.clear();

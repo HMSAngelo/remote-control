@@ -24,7 +24,7 @@ use crate::{
     cursor::{self, CursorImage},
     log,
     proto::Msg,
-    vp::letterbox,
+    vp::display_rect,
 };
 
 use super::{PICTURE, STATE, WM_APP_CURSOR, active, current_monitor_wh, fullscreen, game_mouse, picture};
@@ -221,7 +221,7 @@ pub fn viewer_cursor_target_size(
     client: (u32, u32),
     monitor_wh: Option<(u32, u32)>,
 ) -> (u16, u16) {
-    let r = letterbox(stream, (client.0.max(1), client.1.max(1)));
+    let r = display_rect(stream, (client.0.max(1), client.1.max(1)), crate::quality::scale_mode());
     let pic_w = (r.right - r.left).max(1) as f64;
     let stream_w = stream.0.max(1) as f64;
     let stream_h = stream.1.max(1) as f64;

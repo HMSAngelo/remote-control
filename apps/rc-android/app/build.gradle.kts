@@ -32,7 +32,7 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "0.1.0"
+    ?: "1.6.0"
 
 // 0.1.2 -> 1002, 1.4.20 -> 1004020: grows with the semver, so Android accepts each update.
 val appVersionCode = appVersionName.substringBefore('-').split('.')

@@ -21,12 +21,12 @@ use crate::{
     keys::{self, KeyRouter, Mods, Route},
     log,
     proto::Msg,
-    vp::letterbox,
+    vp::display_rect,
 };
 
 use super::{
-    STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, WM_APP_RELEASE, close, fullscreen, game_mouse, hand_off,
-    hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send, set_host_cursor,
+    STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, WM_APP_RELEASE, WM_APP_TOGGLE_HUD, close, fullscreen, game_mouse,
+    hand_off, hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send, set_host_cursor,
     show_title, sibling_foreground_state,
 };
 
@@ -338,7 +338,11 @@ pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16, bool) {
         let _ = GetClientRect(hwnd, &mut c);
     }
     let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
-    let r = letterbox(stream, (c.right.max(1) as u32, c.bottom.max(1) as u32));
+    let r = display_rect(
+        stream,
+        (c.right.max(1) as u32, c.bottom.max(1) as u32),
+        crate::quality::scale_mode(),
+    );
     let norm = |v: i32, a: i32, b: i32| -> u16 {
         let span = (b - a - 1).max(1) as i64;
         ((v - a).clamp(0, span as i32) as i64 * 65535 / span) as u16
@@ -421,6 +425,12 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             }
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RELEASE, WPARAM(0), LPARAM(0));
+            }
+            true
+        }
+        Route::ToggleHud => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_TOGGLE_HUD, WPARAM(0), LPARAM(0));
             }
             true
         }
@@ -541,6 +551,10 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
         unsafe {
             let _ = DestroyWindow(hwnd());
         }
+        return true;
+    }
+    if hotkey && vk == 'S' as u32 {
+        crate::hud::toggle();
         return true;
     }
     if hotkey && let Some(m) = keys::monitor_key(vk) {

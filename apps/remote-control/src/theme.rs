@@ -20,7 +20,7 @@ use windows::{
         Graphics::Dwm::{
             DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
             DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -64,6 +64,13 @@ pub fn frame(hwnd: HWND, caption: u32) {
 #[cfg(windows)]
 pub fn system_corners(hwnd: HWND) {
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DEFAULT);
+}
+
+/// Square corners for true borderless fullscreen so Windows 11 DWM never clips
+/// the four corners or forces compositor round-corner fallback.
+#[cfg(windows)]
+pub fn square_corners(hwnd: HWND) {
+    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
 }
 
 /// The exe's icon resource (see build.rs).

@@ -54,17 +54,14 @@ pub(crate) fn physical_output_ready(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[
         && super::target_signal(p, modes).is_some())
 }
 
-/// Clamps a physical primary display's `(width, height, hz)` into SudoVDA's
+/// Scales a physical primary display's `(width, height, hz)` into SudoVDA's
 /// accepted bounds (even dimensions, long side 1280..=3840, short side 720..=2160,
-/// hz 60..=240).
+/// hz 60..=240) while preserving its original aspect ratio.
 pub(crate) fn choose_virtual_spec(w: u32, h: u32, hz: u32) -> (u16, u16, u16) {
     if w == 0 || h == 0 {
         return (vdisplay::DEFAULT_WIDTH, vdisplay::DEFAULT_HEIGHT, vdisplay::DEFAULT_HZ);
     }
-    let portrait = h > w;
-    let long = w.max(h).clamp(1280, 3840) & !1;
-    let short = h.min(w).clamp(720, 2160) & !1;
-    let (cw, ch) = if portrait { (short as u16, long as u16) } else { (long as u16, short as u16) };
+    let (cw, ch) = crate::quality::fit_vdisplay_dimensions(w.min(65535) as u16, h.min(65535) as u16);
     let chz = (hz.clamp(60, 240)) as u16;
     vdisplay::validate_spec(cw, ch, chz).unwrap_or((vdisplay::DEFAULT_WIDTH, vdisplay::DEFAULT_HEIGHT, vdisplay::DEFAULT_HZ))
 }
