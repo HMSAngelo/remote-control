@@ -81,11 +81,11 @@ impl Res {
 
 /// The menu's chips, in order (0 = Auto).
 pub const RESOLUTIONS: [Res; 5] = [Res::Auto, Res::Native, Res::Short(1440), Res::Short(1080), Res::Short(720)];
-pub const FRAME_RATES: [u8; 5] = [0, 30, 60, 120, 144];
-pub const BITRATES: [u16; 6] = [0, 5, 10, 20, 40, 80];
+pub const FRAME_RATES: [u8; 6] = [0, 30, 60, 120, 144, 240];
+pub const BITRATES: [u16; 7] = [0, 10, 20, 40, 80, 120, 150];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
-const AUTO_FPS_MAX: u8 = 144;
+const AUTO_FPS_MAX: u8 = 240;
 
 /// The screen the session window is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -812,6 +812,7 @@ mod tests {
         for c in [
             Choice::default(),
             Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false },
+            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false },
             Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true },
         ] {
             let line = c.line("abc");
@@ -843,7 +844,7 @@ mod tests {
     fn what_the_host_is_asked_for() {
         let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
-        assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 144, 0, false, true));
+        assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 165, 0, false, true));
         let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
@@ -855,7 +856,8 @@ mod tests {
         let auto = Choice::default();
         assert_eq!(auto.fps_on(Screen { size: (2880, 1920), hz: 120, dpi_percent: 100 }), 120);
         assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 59, dpi_percent: 100 }), 59);
-        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 240, dpi_percent: 100 }), 144, "at most the menu's highest");
+        assert_eq!(auto.fps_on(Screen { size: (2560, 1440), hz: 240, dpi_percent: 100 }), 240, "native 240 Hz");
+        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 360, dpi_percent: 100 }), 240, "at most the menu's highest");
         assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 0, dpi_percent: 100 }), 60, "unknown");
         assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 1, dpi_percent: 100 }), 60, "the hardware's default");
         let fixed = Choice { fps: 30, ..auto };

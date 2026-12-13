@@ -44,6 +44,8 @@ pub struct Snap {
     pub hide_trans_tip: bool,
     /// Show fleet management & batch deployment UI (enabled via `remote-control set fleet on`).
     pub fleet_mode: bool,
+    /// Windows desktop capture backend preference (auto / wgc / dxgi).
+    pub capture_mode: crate::store::CaptureMode,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
     pub hosting: Option<String>,
@@ -152,6 +154,8 @@ pub struct Dev {
     pub form: u8,
     /// App version reported by the peer in MeetHi/MeetWelcome (empty for older peers).
     pub version: String,
+    /// Saved primary physical NIC MAC address for Wake-on-LAN (empty if unknown).
+    pub mac: String,
 }
 
 impl Dev {
@@ -265,6 +269,10 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     has_axes = true;
                 }
                 s.fleet_mode = on(13);
+                let cap_field = g(14);
+                if !cap_field.is_empty() {
+                    s.capture_mode = crate::store::CaptureMode::parse(&cap_field);
+                }
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
@@ -310,6 +318,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     form: g(12).parse().unwrap_or(0),
                     version: g(13),
                     platform: g(14).parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
+                    mac: g(15),
                 });
             }
             "vdisplay-recovery" => s.vdisplay_recovery = true,
@@ -496,7 +505,13 @@ impl Sh {
         let answer = match local {
             Some(n) => n.request(line),
             None => {
-                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
+                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-close\t") {
+                    30
+                } else if line.starts_with("wake\t") {
+                    15
+                } else {
+                    1
+                };
                 crate::pipe::call(node::PIPE, line, Duration::from_secs(seconds))?
             }
         };
@@ -966,6 +981,49 @@ impl Backend {
             return;
         }
         self.act(&format!("set-language\t{}", lang.as_str()));
+    }
+
+    pub fn set_capture_mode(&self, mode: crate::store::CaptureMode) {
+        #[cfg(windows)]
+        crate::capture::set_capture_mode(mode);
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().capture_mode = mode;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set-capture\t{}", mode.as_str()));
+    }
+
+    /// Sends Wake-on-LAN (direct LAN broadcast + automatic cross-WAN peer relay) on a background thread.
+    pub fn wake(&self, id: EndpointId, name: String) {
+        if PREVIEW {
+            self.preview_only();
+            return;
+        }
+        let b = self.clone();
+        let r = std::thread::Builder::new().name("wol".into()).spawn(move || {
+            match b.sh.request(&format!("wake\t{id}")) {
+                Ok(detail) => {
+                    let msg = if crate::i18n::is_en() {
+                        format!("Wake-on-LAN sent to \"{name}\": {detail}")
+                    } else {
+                        format!("已向「{name}」发送唤醒指令：{detail}")
+                    };
+                    b.sh.note(Tone::Ok, msg);
+                }
+                Err(e) => {
+                    let msg = if crate::i18n::is_en() {
+                        format!("Could not wake \"{name}\": {e:#}")
+                    } else {
+                        format!("唤醒「{name}」失败：{e:#}")
+                    };
+                    b.sh.note(Tone::Err, msg);
+                }
+            }
+        });
+        if let Err(e) = r {
+            self.sh.note(Tone::Err, format!("{e}"));
+        }
     }
 
     pub fn set_theme(&self, pref: crate::theme::ThemePref) {
@@ -1758,5 +1816,18 @@ mod tests {
         let legacy = parse(&format!("me\t{me}\t0\n"));
         assert_eq!(legacy.form, rc_proto::proto::FORM_UNKNOWN);
         assert!(!legacy.service);
+    }
+
+    #[test]
+    fn parse_snap_reads_capture_mode_and_wol_mac() {
+        let id = SecretKey::from_bytes(&[42u8; 32]).public();
+        let text = format!(
+            "settings\tPC\tPC\t1\t1\t1\t1\t1\tzh\t0\tauto\t0\t\t0\tdxgi\n\
+             dev\t{id}\t1\t1\t-\toffline\t0.0\t0\t0\tGamingPC\t-\t0\t1\t1.4.0\t2\tAA:BB:CC:DD:EE:FF\n"
+        );
+        let snap = parse(&text);
+        assert_eq!(snap.capture_mode, crate::store::CaptureMode::Dxgi);
+        assert_eq!(snap.devs.len(), 1);
+        assert_eq!(snap.devs[0].mac, "AA:BB:CC:DD:EE:FF");
     }
 }

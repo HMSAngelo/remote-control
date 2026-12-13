@@ -986,6 +986,7 @@ mod tests {
             platform: rc_proto::proto::PLATFORM_PC,
             form: 0,
             version: String::new(),
+            mac: String::new(),
         }
     }
 

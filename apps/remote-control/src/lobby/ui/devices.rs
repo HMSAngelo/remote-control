@@ -91,7 +91,15 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
             (label, pal().text3, false)
         }
         Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text3, true),
-        Status::Offline => (tr("离线", "Offline").into(), pal().text3, false),
+        Status::Offline => (
+            if d.listed && !d.phone && !d.mac.is_empty() {
+                tr("离线 · 支持远程唤醒", "Offline · WOL ready").into()
+            } else {
+                tr("离线", "Offline").into()
+            },
+            pal().text3,
+            false,
+        ),
         Status::Unreachable => (tr("无法连接", "Unable to connect").into(), pal().amber_text, false),
         Status::Refused(r) => (meet::refusal_text(r).into(), pal().amber_text, false),
     };
@@ -1730,6 +1738,7 @@ impl App {
             Cancel,
             CancelRemember,
             Remember,
+            Wake,
         }
         let ctx = ui.ctx().clone();
         let id = Id::new(("dev-card", d.id));
@@ -1939,6 +1948,15 @@ impl App {
             if cancel_ctl {
                 btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::Cancel, named("取消控制", "Cancel controlling")));
             }
+            if !self.host_only
+                && d.listed
+                && !d.phone
+                && d.status == Status::Offline
+                && !d.mac.is_empty()
+                && session.is_none()
+            {
+                btns.push((tr("唤醒", "Wake"), DevLook::Ghost, Some(ic::POWER), Act::Wake, named("远程唤醒", "Wake")));
+            }
         }
         let hint = match tap {
             _ if !btns.is_empty() => None,
@@ -2098,6 +2116,7 @@ impl App {
                 Ok(_) => {}
                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
             },
+            Some(Act::Wake) => self.b.wake(d.id, d.name.clone()),
             None => {}
         }
         if hide_more {
@@ -2130,6 +2149,17 @@ impl App {
             }
         }
         if can_term && d.listed {
+            if !online {
+                let wake_sub = if d.mac.is_empty() {
+                    Some(tr("需先上线获取 MAC", "MAC pending"))
+                } else {
+                    Some(d.mac.as_str())
+                };
+                if menu_item_enabled(ui, Some(ic::POWER), tr("远程唤醒 (WOL)", "Wake-on-LAN"), wake_sub, false, false, true).clicked() {
+                    ui.close();
+                    self.b.wake(d.id, d.name.clone());
+                }
+            }
             let upd_sub = if d.version.is_empty() {
                 None
             } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {

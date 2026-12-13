@@ -272,7 +272,7 @@ pub fn auto_bps(w: u32, h: u32, fps: u32) -> u32 {
     let pixels = w as f64 * h as f64 / (1920.0 * 1080.0);
     let fps = fps.max(1) as f64;
     let per_fps = if fps <= 60.0 { fps / 30.0 } else { (fps / 60.0).sqrt() * 2.0 };
-    (10e6 * pixels * per_fps).clamp(2e6, 150e6) as u32
+    (10e6 * pixels * per_fps).clamp(2e6, 200e6) as u32
 }
 
 /// The frame rate to stream: what the viewer asked for, at most what this
@@ -759,11 +759,24 @@ fn allow_dxgi_fp16(
     users_desktop && suppressed != Some(current_key)
 }
 
-fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
+fn capture_backend_for(
+    mode: crate::store::CaptureMode,
+    retry: Option<Backend>,
+    users_desktop: bool,
+    warp: bool,
+    exact: bool,
+) -> Backend {
     if let Some(b) = retry { return b; }
-    if warp && !exact { Backend::Gdi }
-    else if users_desktop { Backend::Wgc }
-    else { Backend::Dxgi }
+    if warp && !exact { return Backend::Gdi; }
+    if !users_desktop { return Backend::Dxgi; }
+    match mode {
+        crate::store::CaptureMode::Auto | crate::store::CaptureMode::Wgc => Backend::Wgc,
+        crate::store::CaptureMode::Dxgi => Backend::Dxgi,
+    }
+}
+
+fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
+    capture_backend_for(crate::capture::capture_mode(), retry, users_desktop, warp, exact)
 }
 
 /// Whether this graphics card encodes HEVC 4:4:4 from AYUV and can make the
@@ -1522,6 +1535,7 @@ fn stream(
     let mut frames = 0u64;
     let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
+    let active_capture_mode = crate::capture::capture_mode();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
         if !sh.output.permits(generation) { return Ok(Next::Capture); }
@@ -1557,7 +1571,10 @@ fn stream(
         // switch (the Winlogon desktop is often still); look every 200 ms.
         if desktop_checked.elapsed() >= Duration::from_millis(200) {
             desktop_checked = Instant::now();
-            if crate::desktop::switched() || crate::monitors::should_reopen(&sh.monitors) {
+            if crate::desktop::switched()
+                || crate::monitors::should_reopen(&sh.monitors)
+                || crate::capture::capture_mode() != active_capture_mode
+            {
                 return Ok(Next::Capture);
             }
             let target_hwnd = sh.target_window.load(Ordering::Acquire);
@@ -2277,8 +2294,9 @@ mod tests {
         assert!((mbps(1920, 1080, 30) - 10.0).abs() < 0.01);
         assert!((mbps(2560, 1440, 60) - 35.6).abs() < 0.1);
         assert!((mbps(1920, 1080, 120) - 28.3).abs() < 0.1);
+        assert!((mbps(2560, 1440, 240) - 71.1).abs() < 0.2);
         assert_eq!(mbps(640, 360, 30), 2.0, "at least 2 Mbps");
-        assert_eq!(mbps(7680, 4320, 144), 150.0, "at most 150 Mbps");
+        assert_eq!(mbps(7680, 4320, 144), 200.0, "at most 200 Mbps");
     }
 
     #[test]
@@ -2376,7 +2394,7 @@ mod tests {
 
     #[test]
     fn pacing_keeps_to_the_frame_rate() {
-        for (fps, hz) in [(120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120)] {
+        for (fps, hz) in [(120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120), (240, 240), (120, 240)] {
             let want = fps.min(hz) as f64;
             let got = sent_per_second(fps, hz);
             assert!((got - want).abs() <= 1.0, "{fps} fps from a {hz} Hz display: {got} a second");
@@ -2574,5 +2592,37 @@ mod tests {
             assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
         }
         assert!(r.check(deadline).is_err());
+    }
+
+    #[test]
+    fn issue52_dxgi_invalid_call_rechecks_without_gdi_fallback() {
+        use Backend::*;
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        let deadline = r.begin(now);
+        let invalid = windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+        let err: anyhow::Error = windows::core::Error::from_hresult(invalid).into();
+        assert!(crate::capture::needs_recheck(invalid));
+        assert!(r.recheck(now, Some(Dxgi), Some(invalid)));
+        assert_eq!(r.retry, Some(Dxgi));
+        assert!(!r.restricted);
+        assert_eq!(r.fallback(Dxgi, true, &err), None);
+        assert_eq!(r.fallback(Dxgi, false, &err), None);
+        assert!(r.check(now + Duration::from_secs(2)).is_ok());
+        assert!(r.check(deadline).is_err());
+    }
+
+    #[test]
+    fn capture_mode_selects_expected_backend() {
+        use crate::store::CaptureMode;
+        use Backend::*;
+        assert_eq!(capture_backend_for(CaptureMode::Auto, None, true, false, false), Wgc);
+        assert_eq!(capture_backend_for(CaptureMode::Wgc, None, true, false, false), Wgc);
+        assert_eq!(capture_backend_for(CaptureMode::Dxgi, None, true, false, false), Dxgi);
+        // Winlogon / lock screen always uses DXGI even when WGC is selected.
+        assert_eq!(capture_backend_for(CaptureMode::Wgc, None, false, false, false), Dxgi);
+        assert_eq!(capture_backend_for(CaptureMode::Auto, None, false, false, false), Dxgi);
+        // Explicit retry backend always wins.
+        assert_eq!(capture_backend_for(CaptureMode::Dxgi, Some(Wgc), true, false, false), Wgc);
     }
 }

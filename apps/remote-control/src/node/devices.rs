@@ -227,6 +227,22 @@ impl Node {
         String::new()
     }
 
+    pub(super) fn set_mac(&self, id: EndpointId, raw: &str) -> Result<String> {
+        let normalized = if raw.trim().is_empty() {
+            String::new()
+        } else {
+            crate::wol::format_mac(crate::wol::parse_mac(raw)?)
+        };
+        let mut st = self.sh.st.lock().unwrap();
+        let d = st
+            .store
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("{}", crate::i18n::tr("设备不在列表中", "Device is not in the list")))?;
+        d.mac = normalized.clone();
+        self.sh.save(&mut st);
+        Ok(normalized)
+    }
+
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
     pub(super) fn remove(&self, id: EndpointId) -> Result<String> {
@@ -576,6 +592,8 @@ impl Node {
         f(&mut st.settings);
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(windows)]
+        crate::capture::set_capture_mode(st.settings.capture_mode);
         crate::i18n::set_pref(st.settings.language);
         #[cfg(win_mac_desktop)]
         crate::theme::set_pref(st.settings.theme);

@@ -243,6 +243,8 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
     let key = args.key.unwrap_or_else(net::default_key_path);
     let settings = store::Settings::load(&store::settings_path(&key));
     crate::i18n::set_pref(settings.language);
+    #[cfg(windows)]
+    crate::capture::set_capture_mode(settings.capture_mode);
     println!(
         "{}",
         tr(
@@ -443,6 +445,14 @@ enum NetProfileState {
     Unknown,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct FrameGenEnv {
+    hags_enabled: Option<bool>,
+    mpo_disabled: bool,
+    capture_mode: crate::store::CaptureMode,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LocalEnv {
     egress_v4: Option<Ipv4Addr>,
@@ -464,6 +474,8 @@ struct LocalEnv {
     firewall: FirewallState,
     net_profile: NetProfileState,
     router_url: Option<String>,
+    #[cfg(windows)]
+    fg_env: Option<FrameGenEnv>,
 }
 
 #[derive(Clone, Debug)]
@@ -1023,6 +1035,27 @@ fn inspect_local_env() -> LocalEnv {
         firewall: check_firewall_state(),
         net_profile: check_network_profile_state(),
         router_url: None,
+        #[cfg(windows)]
+        fg_env: Some(inspect_frame_gen_env()),
+    }
+}
+
+#[cfg(windows)]
+fn inspect_frame_gen_env() -> FrameGenEnv {
+    let hags_enabled = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("HwSchMode").ok())
+        .map(|v| v == 2);
+    let mpo_disabled = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows\Dwm")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("OverlayTestMode").ok())
+        .is_some_and(|v| v == 5);
+    FrameGenEnv {
+        hags_enabled,
+        mpo_disabled,
+        capture_mode: crate::capture::capture_mode(),
     }
 }
 
@@ -3198,6 +3231,77 @@ fn build_report(
     }
     let summary = summary_parts.join(" · ");
 
+    #[cfg(windows)]
+    if let Some(fg) = &local.fg_env {
+        const DISABLE_MPO_CMD: &str =
+            r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\Dwm" /v OverlayTestMode /t REG_DWORD /d 5 /f"#;
+        let hags_str = match fg.hags_enabled {
+            Some(true) => tr("已开启", "Enabled"),
+            Some(false) => tr("未开启", "Disabled"),
+            None => tr("默认", "Default"),
+        };
+        let mpo_str = if fg.mpo_disabled {
+            tr("已禁用 (Composed Flip)", "Disabled (Composed Flip)")
+        } else {
+            tr("默认启用 (Independent Flip)", "Default (Independent Flip)")
+        };
+        let wgc_active = fg.capture_mode != crate::store::CaptureMode::Dxgi;
+        let detail = if is_en() {
+            format!(
+                "Capture backend: {} · HAGS: {hags_str} · DWM MPO: {mpo_str} · 240Hz / 3-buffer WGC ready",
+                fg.capture_mode.as_str().to_uppercase()
+            )
+        } else {
+            format!(
+                "捕获后端：{} · HAGS 硬件加速：{hags_str} · DWM MPO：{mpo_str} · 已启用 240Hz 三缓冲 WGC",
+                fg.capture_mode.as_str().to_uppercase()
+            )
+        };
+        let (title, guidance, actions) = if !wgc_active {
+            (
+                tr("帧生成捕获提示：当前为 DXGI 模式", "Frame Gen Capture: DXGI mode active").into(),
+                tr(
+                    "Lossless Scaling (LSFG) 与 FSR 3 帧生成需要 WGC 捕获；请在设置中将「捕获方式」切回「自动 (WGC)」或「WGC」。",
+                    "Lossless Scaling (LSFG) and FSR 3 Frame Gen require WGC capture; switch Capture Backend back to Auto (WGC) or WGC in Settings.",
+                )
+                .into(),
+                Vec::new(),
+            )
+        } else if fg.mpo_disabled {
+            (
+                tr("帧生成与 240Hz 捕获已就绪", "Frame Gen & 240Hz Capture Ready").into(),
+                tr(
+                    "Lossless Scaling / FSR 3 FG 可直接捕获；游戏设为无边框窗口时 DLSS 3/4 帧生成亦可通过 DWM Composed Flip 捕获。",
+                    "Lossless Scaling & FSR 3 FG capture natively; borderless windowed games can also capture DLSS 3/4 FG via DWM Composed Flip.",
+                )
+                .into(),
+                Vec::new(),
+            )
+        } else {
+            (
+                tr("高刷与帧生成捕获状态（LSFG / FSR 3 就绪）", "High-Hz & Frame Gen Capture (LSFG / FSR 3 Ready)").into(),
+                tr(
+                    "Lossless Scaling 与 FSR 3 帧生成已开箱即用；若需捕获 NVIDIA DLSS 3/4 帧生成（避免绕过 DWM 硬件叠加层），请将游戏设为无边框窗口，并以管理员身份执行下方禁用 MPO 命令后重启电脑。",
+                    "Lossless Scaling and FSR 3 FG work out of the box. To capture NVIDIA DLSS 3/4 FG (bypassing hardware MPO flip queue), use Borderless Windowed mode and run the disable-MPO command as Administrator, then reboot.",
+                )
+                .into(),
+                vec![FixAction::CopyText {
+                    label_zh: "复制禁用 MPO 命令",
+                    label_en: "Copy Disable-MPO Cmd",
+                    text: DISABLE_MPO_CMD.into(),
+                }],
+            )
+        };
+        items.push(CheckItem {
+            id: "frame_gen",
+            level: if wgc_active && fg.mpo_disabled { Level::Ok } else { Level::Info },
+            title,
+            detail,
+            guidance,
+            actions,
+        });
+    }
+
     let mut raw_lines = Vec::new();
     raw_lines.push(format!(
         "app=Remote Control v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
@@ -3287,6 +3391,16 @@ fn build_report(
         raw_lines.push(format!(
             "public_relay=best_https:{:?} best_qad_ms:{:?}",
             pub_https_best, pub_qad_best
+        ));
+    }
+
+    #[cfg(windows)]
+    if let Some(fg) = &local.fg_env {
+        raw_lines.push(format!(
+            "capture_and_fg=mode:{} hags:{:?} mpo_disabled:{}",
+            fg.capture_mode.as_str(),
+            fg.hags_enabled,
+            fg.mpo_disabled
         ));
     }
 
@@ -3408,6 +3522,7 @@ mod tests {
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let mut nr = NetReport::default();
         nr.udp_v4 = true;
@@ -3480,6 +3595,7 @@ mod tests {
             firewall: FirewallState::Blocked,
             net_profile: NetProfileState::Public,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: true,
@@ -3572,6 +3688,7 @@ mod tests {
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: true,
@@ -3632,6 +3749,7 @@ mod tests {
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: true,
@@ -3778,6 +3896,7 @@ mod tests {
             firewall: FirewallState::OutboundBlocked,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: false,
@@ -3847,6 +3966,7 @@ mod tests {
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: true,
@@ -3920,6 +4040,7 @@ mod tests {
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
             router_url: None,
+            ..LocalEnv::default()
         };
         let input = DoctorInput {
             public_relays: false,
@@ -3965,5 +4086,31 @@ mod tests {
         let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
         assert_eq!(relay.level, Level::Warn);
         assert!(relay.detail.contains("290"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_gen_doctor_item_reports_mpo_and_capture_mode() {
+        let input = DoctorInput { public_relays: true, lan_visible: true, own_relays: vec![] };
+        let mut local = LocalEnv::default();
+        local.fg_env = Some(FrameGenEnv {
+            hags_enabled: Some(true),
+            mpo_disabled: false,
+            capture_mode: crate::store::CaptureMode::Auto,
+        });
+        let rep = build_report(&input, &local, None, None, 0, &[], None, None, 10);
+        let fg = rep.items.iter().find(|i| i.id == "frame_gen").expect("frame_gen item");
+        assert_eq!(fg.level, Level::Info);
+        assert!(fg.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text.contains("OverlayTestMode"))));
+
+        local.fg_env = Some(FrameGenEnv {
+            hags_enabled: Some(true),
+            mpo_disabled: true,
+            capture_mode: crate::store::CaptureMode::Wgc,
+        });
+        let rep2 = build_report(&input, &local, None, None, 0, &[], None, None, 10);
+        let fg2 = rep2.items.iter().find(|i| i.id == "frame_gen").expect("frame_gen item");
+        assert_eq!(fg2.level, Level::Ok);
+        assert!(fg2.actions.is_empty());
     }
 }

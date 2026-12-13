@@ -39,11 +39,14 @@ pub const VIGEMBUS_INSTALLER_URL: &str =
 /// Symmetric stick deadzone (±5%).
 pub const STICK_DEADZONE: f32 = 0.05;
 
-/// Minimum interval for strength changes while the motors are running (~30 Hz).
-const RUMBLE_THROTTLE: Duration = Duration::from_millis(33);
+/// Minimum interval for strength changes while the motors are running (~60 Hz).
+const RUMBLE_THROTTLE: Duration = Duration::from_millis(16);
 
-/// Viewer gamepad polling interval (~125 Hz).
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Re-emit sustained non-zero rumble before the viewer's 5 s effect expires.
+const RUMBLE_KEEPALIVE: Duration = Duration::from_secs(3);
+
+/// Viewer gamepad polling interval (~250 Hz).
+const POLL_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Brief grace before unplugging virtual controllers on focus loss while sibling
 /// display windows exist, absorbing cross-process focus transitions.
@@ -343,10 +346,11 @@ impl RumbleGate {
     fn should_send(&mut self, motors: (u8, u8), now: Instant) -> bool {
         if let Some((last, sent_at)) = self.last_sent {
             if last == motors {
-                return false;
-            }
-            // Preserve both edges of a pulse. XInput may send the start only once.
-            if last != (0, 0) && motors != (0, 0) && now.duration_since(sent_at) < RUMBLE_THROTTLE {
+                if motors == (0, 0) || now.duration_since(sent_at) < RUMBLE_KEEPALIVE {
+                    return false;
+                }
+            } else if last != (0, 0) && motors != (0, 0) && now.duration_since(sent_at) < RUMBLE_THROTTLE {
+                // Preserve both edges of a pulse. XInput may send the start only once.
                 return false;
             }
         }
@@ -784,7 +788,7 @@ fn start_rumble_effect(
     large_motor: u8,
     small_motor: u8,
 ) -> Option<Effect> {
-    let duration = Ticks::from_ms(1000);
+    let duration = Ticks::from_ms(5000);
     let mut builder = EffectBuilder::new();
     if large_motor > 0 {
         builder.add_effect(BaseEffect {
@@ -898,9 +902,13 @@ mod tests {
         assert!(!gate.should_send((110, 45), at(3)));
         assert!(gate.should_send((0, 0), at(4)));
         assert!(!gate.should_send((0, 0), at(5)));
-        assert!(gate.should_send((195, 97), at(6)));
-        assert!(!gate.should_send((110, 45), at(38)));
-        assert!(gate.should_send((110, 45), at(39)));
+        assert!(!gate.should_send((0, 0), at(5000))); // Zero never re-emits on keepalive.
+        assert!(gate.should_send((195, 97), at(5006)));
+        assert!(!gate.should_send((110, 45), at(5021)));
+        assert!(gate.should_send((110, 45), at(5022)));
+        // Sustained rumble re-emits after RUMBLE_KEEPALIVE (3 s) so long effects never cut off.
+        assert!(!gate.should_send((110, 45), at(8021)));
+        assert!(gate.should_send((110, 45), at(8022)));
     }
 
     #[test]

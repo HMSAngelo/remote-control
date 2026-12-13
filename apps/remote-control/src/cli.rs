@@ -284,6 +284,8 @@ Settings (as on the Settings page; the ones not given stay as they are):
   lan on|off           LAN discovery
   name <name>          this computer's name (\"\" for the computer name)
   language auto|zh|en
+  capture auto|wgc|dxgi Windows capture backend (auto = WGC + DXGI fallback; wgc = optimal for Lossless Scaling / FSR 3 FG; dxgi = DXGI Desktop Duplication)
+  mac <id>=<MAC>       bind or clear a saved device's Wake-on-LAN MAC address (e.g. `<device-id>=AA:BB:CC:DD:EE:FF`)
   boot on|off          start with Windows (background service)
   lock on|off          lock screen control (background service)
   awake on|off         keep awake on AC power (background service)
@@ -391,10 +393,31 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 switches.push((format!("language {value}"), format!("set-language\t{value}")));
             }
+            "capture" => {
+                if !matches!(value.as_str(), "auto" | "wgc" | "dxgi") {
+                    bail!("`capture` is auto, wgc or dxgi, not `{value}`");
+                }
+                switches.push((format!("capture {value}"), format!("set-capture\t{value}")));
+            }
+            "mac" => {
+                let (dev, raw_mac) = value
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("`mac` expects `<device-id>=<AA:BB:CC:DD:EE:FF>`"))?;
+                let id: EndpointId = dev
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("`mac` device must be a 64-char hex device ID"))?;
+                let norm = if raw_mac.trim().is_empty() {
+                    String::new()
+                } else {
+                    crate::wol::format_mac(crate::wol::parse_mac(raw_mac)?)
+                };
+                devices.push((format!("mac {}", id.fmt_short()), format!("set-mac\t{id}\t{norm}")));
+            }
             "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" | "ai-admin" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only, fleet, ai-admin)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, capture, mac, boot, lock, awake, host-only, fleet, ai-admin)"),
         }
     }
     relays.reverse();
@@ -457,6 +480,67 @@ fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&s
             _ => bail!("{what}: unexpected answer {answer:?}"),
         }
     }
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct WolArgs {
+    /// Target device name, device ID, or MAC address (AA:BB:CC:DD:EE:FF).
+    pub target: String,
+    /// Optional broadcast IP override (default: every active physical LAN NIC).
+    #[arg(long)]
+    pub broadcast: Option<String>,
+    /// Relay WOL through an online "My PC" peer (name or device ID) for cross-WAN wakeup.
+    #[arg(long)]
+    pub via: Option<String>,
+    /// Device key file (used when no node is running locally).
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+}
+
+/// Wakes a saved device or raw MAC address via Wake-on-LAN (direct LAN + optional peer relay).
+pub fn wol(a: WolArgs) -> Result<()> {
+    let target = a.target.replace(['\t', '\r', '\n'], " ").trim().to_string();
+    let bcast = a.broadcast.as_deref().unwrap_or("").replace(['\t', '\r', '\n'], " ").trim().to_string();
+    let via = a.via.as_deref().unwrap_or("").replace(['\t', '\r', '\n'], " ").trim().to_string();
+    if a.key.is_none() {
+        let req = format!("wake\t{target}\t{bcast}\t{via}");
+        if let Ok(reply) = node::call_here_with_wait(&req, Duration::from_secs(12)) {
+            let msg = parse_node_reply(&reply)?;
+            println!("{}", msg.trim());
+            return Ok(());
+        }
+    }
+    if !via.is_empty() {
+        bail!("--via requires a running local Remote Control node (lobby, background service, or `remote-control host`)");
+    }
+    let mac = if let Ok(octets) = crate::wol::parse_mac(&target) {
+        crate::wol::format_mac(octets)
+    } else {
+        let key = a.key.unwrap_or_else(net::default_key_path);
+        let store = Store::load(&store::devices_path(&key))?;
+        let q_lower = target.to_ascii_lowercase();
+        let dev = store
+            .listed()
+            .find(|d| {
+                d.id.to_string().eq_ignore_ascii_case(&target)
+                    || d.id.to_string().starts_with(&q_lower)
+                    || d.name.to_ascii_lowercase() == q_lower
+            })
+            .or_else(|| store.listed().find(|d| d.name.to_ascii_lowercase().contains(&q_lower)))
+            .ok_or_else(|| anyhow!("device `{target}` not found in devices.txt and not a valid MAC address"))?;
+        if dev.mac.is_empty() {
+            bail!(
+                "no MAC saved for `{}` ({}); bring it online once or run `remote-control set mac {}=AA:BB:CC:DD:EE:FF`",
+                dev.name,
+                dev.id,
+                dev.id
+            );
+        }
+        dev.mac.clone()
+    };
+    let summary = crate::wol::send_wol(&mac, (!bcast.is_empty()).then_some(bcast.as_str()))?;
+    println!("WOL sent: {summary}");
     Ok(())
 }
 
@@ -756,6 +840,13 @@ mod tests {
             "the name first, the first relay last (it ends up the chosen one)"
         );
         assert_eq!(lines(&["lan", "on", "language", "en", "name", ""]), ["set-name\t", "set\tlan\t1", "set-language\ten"]);
+        assert_eq!(lines(&["capture", "wgc"]), ["set-capture\twgc"]);
+        assert_eq!(lines(&["capture", "dxgi"]), ["set-capture\tdxgi"]);
+        let mac_id = iroh::SecretKey::from_bytes(&[33u8; 32]).public();
+        assert_eq!(
+            lines(&["mac", &format!("{mac_id}=aa-bb-cc-dd-ee-ff")]),
+            [format!("set-mac\t{mac_id}\tAA:BB:CC:DD:EE:FF")]
+        );
         assert_eq!(lines(&["name", "a\tb"]), ["set-name\ta b"]);
     }
 
@@ -790,6 +881,8 @@ mod tests {
             &["allow", "not-an-id"],
             &["revoke", "rc1bad"],
             &["language", "fr"],
+            &["capture", "opengl"],
+            &["mac", "not-valid"],
             &["colour", "on"],
             &["lan", "off", "relay", "rcr1xyz"],
         ] {

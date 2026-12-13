@@ -242,8 +242,10 @@ fn default_speed(encoder: &str, fps: u32) -> u32 {
         50
     } else if fps <= 100 {
         33
-    } else {
+    } else if fps <= 165 {
         20
+    } else {
+        10
     }
 }
 

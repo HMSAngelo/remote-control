@@ -136,11 +136,13 @@ impl Wgc {
         }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
+        // 3 buffers match `RING = 3` so 240 Hz and frame-generated streams
+        // (Lossless Scaling / FSR 3 FG / Composed Flip) never stall on CopyResource.
         let (pool, fp16) = if want_fp16 {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d,
                 DirectXPixelFormat::R16G16B16A16Float,
-                2,
+                3,
                 size,
             ) {
                 Ok(p) => (p, true),
@@ -149,7 +151,7 @@ impl Wgc {
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &d3d,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        3,
                         size,
                     )?,
                     false,
@@ -160,7 +162,7 @@ impl Wgc {
                 Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &d3d,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    3,
                     size,
                 )?,
                 false,

@@ -174,6 +174,44 @@ impl App {
                         }
                     });
             }
+            #[cfg(windows)]
+            {
+                let cur_cap = snap.capture_mode;
+                Item::new(Lead::Icon(ic::DESKTOP), tr("捕获方式", "Capture Backend"))
+                    .desc(tr(
+                        "WGC 支持无光标与 Lossless Scaling / FSR 3 帧生成捕获；DXGI 延迟开销更低",
+                        "WGC supports cursor-free & Lossless Scaling / FSR 3 Frame Gen capture; DXGI has lower overhead",
+                    ))
+                    .right_width(276.0)
+                    .show(ui, |ui| {
+                        let prefs = [
+                            crate::store::CaptureMode::Auto,
+                            crate::store::CaptureMode::Wgc,
+                            crate::store::CaptureMode::Dxgi,
+                        ];
+                        let labels = [tr("自动 (WGC)", "Auto (WGC)"), "WGC", "DXGI"];
+                        let on = prefs.iter().position(|p| *p == cur_cap).unwrap_or(0);
+                        if let Some(i) = set_seg(ui, &labels, on) {
+                            b.set_capture_mode(prefs[i]);
+                        }
+                    });
+            }
+            if let Some(mac) = crate::wol::local_primary_mac() {
+                let mac_desc = if is_en() {
+                    format!("Primary LAN MAC: {mac} (auto-shared with trusted My Devices for Wake-on-LAN)")
+                } else {
+                    format!("本机主网卡 MAC：{mac}（供远程唤醒 WOL 使用，已自动同步给「我的设备」）")
+                };
+                Item::new(Lead::Icon(ic::POWER), tr("远程唤醒 MAC", "Wake-on-LAN MAC"))
+                    .desc(&mac_desc)
+                    .right_width(110.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("复制 MAC", "Copy MAC")).icon(ic::COPY).show(ui).clicked() {
+                            ui.ctx().copy_text(mac.clone());
+                            theme_toast = Some(tr("已复制本机 MAC 地址", "Local MAC address copied").into());
+                        }
+                    });
+            }
         });
         if let Some(msg) = theme_toast {
             self.toast(Tone::Ok, msg);

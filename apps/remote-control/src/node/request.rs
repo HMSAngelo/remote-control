@@ -57,6 +57,15 @@ impl Node {
                     None => "err\tbad id\n".into(),
                 };
             }
+            "wake" => {
+                let target = f.get(1).copied().unwrap_or("").trim();
+                let bcast = f.get(2).copied().map(str::trim).filter(|s| !s.is_empty());
+                let via = f.get(3).copied().map(str::trim).filter(|s| !s.is_empty());
+                return match self.wake_device(target, bcast, via) {
+                    Ok(msg) => format!("ok\t{msg}"),
+                    Err(e) => format!("err\t{}\n", format!("{e:#}").replace(['\t', '\r', '\n'], " ")),
+                };
+            }
             _ => {}
         }
         let _rt = self.sh.rt.enter();
@@ -153,6 +162,8 @@ impl Node {
             }
             "set-name" => Ok(self.settings(|s| s.name = clean(f.get(1).copied().unwrap_or("")))),
             "set-language" => Ok(self.settings(|s| s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or("")))),
+            "set-capture" => Ok(self.settings(|s| s.capture_mode = crate::store::CaptureMode::parse(f.get(1).copied().unwrap_or("")))),
+            "set-mac" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.set_mac(i, f.get(2).copied().unwrap_or(""))),
             "set-theme" => Ok(self.settings(|s| s.theme = crate::theme::ThemePref::parse(f.get(1).copied().unwrap_or("")))),
             "set-theme-axes" => Ok(self.settings(|s| {
                 if let Some(a) = crate::theme::ThemeAxes::parse(f.get(1).copied().unwrap_or("")) {
@@ -274,7 +285,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -288,6 +299,7 @@ impl Node {
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
             s.fleet_mode as u8,
+            s.capture_mode.as_str(),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -503,6 +515,138 @@ impl Node {
             Err(anyhow!("{resp}"))
         }
     }
+
+    fn resolve_listed_target(&self, query: &str) -> Option<(EndpointId, String, String)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let st = self.sh.st.lock().unwrap();
+        if let Ok(id) = q.parse::<EndpointId>()
+            && let Some(d) = st.store.get(&id)
+        {
+            return Some((d.id, self.sh.shown_name(&st, &d.id), d.mac.clone()));
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let mut exact = None;
+        let mut partial = None;
+        for d in st.store.listed() {
+            let shown = self.sh.shown_name(&st, &d.id);
+            let shown_l = shown.to_ascii_lowercase();
+            let id_s = d.id.to_string();
+            if shown_l == q_lower || id_s.starts_with(&q_lower) {
+                exact = Some((d.id, shown, d.mac.clone()));
+                break;
+            }
+            if partial.is_none() && shown_l.contains(&q_lower) {
+                partial = Some((d.id, shown, d.mac.clone()));
+            }
+        }
+        exact.or(partial)
+    }
+
+    fn wake_device(&self, target: &str, broadcast: Option<&str>, via: Option<&str>) -> Result<String> {
+        let target = target.trim();
+        if target.is_empty() {
+            bail!("{}", crate::i18n::tr("请指定目标设备或 MAC 地址", "Specify a target device or MAC address"));
+        }
+        let (mac, target_id) = if let Ok(octets) = crate::wol::parse_mac(target) {
+            (crate::wol::format_mac(octets), None)
+        } else if let Some((id, name, saved_mac)) = self.resolve_listed_target(target) {
+            if saved_mac.is_empty() {
+                bail!(
+                    "{}",
+                    if crate::i18n::is_en() {
+                        format!(
+                            "No MAC address saved for \"{name}\" yet; bring it online once to auto-learn or run `remote-control set mac {id}=AA:BB:CC:DD:EE:FF`"
+                        )
+                    } else {
+                        format!(
+                            "尚未记录「{name}」的 MAC 地址：请先上线一次自动获取，或运行 `remote-control set mac {id}=AA:BB:CC:DD:EE:FF` 手动绑定"
+                        )
+                    }
+                );
+            }
+            (saved_mac, Some(id))
+        } else {
+            bail!(
+                "{}",
+                crate::i18n::tr("未找到目标设备，且不是有效的 MAC 地址", "Target device not found and not a valid MAC address")
+            );
+        };
+
+        let payload = match broadcast {
+            Some(b) if !b.is_empty() => format!("{mac}\t{b}"),
+            _ => mac.clone(),
+        };
+
+        if let Some(via_query) = via {
+            let (via_id, via_name, _) = self.resolve_listed_target(via_query).ok_or_else(|| {
+                anyhow!("{}", crate::i18n::tr("未找到指定的中继设备", "Specified WOL relay device not found"))
+            })?;
+            let resp = self.admin_call(via_id, proto::ADMIN_WAKE_LAN, payload, Duration::from_secs(6))?;
+            log!("WOL relayed via {} ({via_name}): {resp}", via_id.fmt_short());
+            return Ok(if crate::i18n::is_en() {
+                format!("Relayed via {via_name}: {resp}")
+            } else {
+                format!("已通过「{via_name}」跨网唤醒：{resp}")
+            });
+        }
+
+        let local_res = crate::wol::send_wol(&mac, broadcast);
+        // Also relay via up to 4 online saved PCs so cross-WAN wakeup works automatically.
+        let relay_candidates: Vec<(EndpointId, String)> = {
+            let st = self.sh.st.lock().unwrap();
+            st.store
+                .listed()
+                .filter(|d| !d.phone && Some(d.id) != target_id)
+                .filter(|d| {
+                    st.peers
+                        .get(&d.id)
+                        .and_then(|p| p.conn.as_ref())
+                        .is_some_and(|c| c.close_reason().is_none())
+                })
+                .take(4)
+                .map(|d| (d.id, self.sh.shown_name(&st, &d.id)))
+                .collect()
+        };
+        let mut relayed: Vec<String> = Vec::new();
+        for (peer_id, peer_name) in relay_candidates {
+            if self
+                .admin_call(peer_id, proto::ADMIN_WAKE_LAN, payload.clone(), Duration::from_secs(4))
+                .is_ok()
+            {
+                relayed.push(peer_name);
+            }
+        }
+        match (local_res, relayed.is_empty()) {
+            (Ok(local_msg), true) => {
+                log!("WOL local: {local_msg}");
+                Ok(if crate::i18n::is_en() {
+                    format!("Sent on LAN ({mac})")
+                } else {
+                    format!("已发送局域网唤醒包（{mac}）")
+                })
+            }
+            (Ok(local_msg), false) => {
+                log!("WOL local + relayed ({}): {local_msg}", relayed.join(", "));
+                Ok(if crate::i18n::is_en() {
+                    format!("Sent on LAN + relayed via {} ({mac})", relayed.join(", "))
+                } else {
+                    format!("已发送局域网唤醒包，并通过 {} 跨网中继（{mac}）", relayed.join("、"))
+                })
+            }
+            (Err(_), false) => {
+                log!("WOL relayed via {}: {mac}", relayed.join(", "));
+                Ok(if crate::i18n::is_en() {
+                    format!("Relayed via {} ({mac})", relayed.join(", "))
+                } else {
+                    format!("已通过 {} 跨网中继唤醒（{mac}）", relayed.join("、"))
+                })
+            }
+            (Err(e), true) => Err(e),
+        }
+    }
 }
 
 impl Shared {
@@ -524,6 +668,10 @@ impl Shared {
         out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
         out += &format!("host_only={}\n", s.host_only as u8);
+        out += &format!("capture_mode={}\n", s.capture_mode.as_str());
+        if let Some(mac) = crate::wol::local_primary_mac() {
+            out += &format!("mac={mac}\n");
+        }
         #[cfg(win_mac_desktop)]
         if let Some(dir) = self.opts.key.parent()
             && let Some(res) = crate::update::read_update_result(dir)
@@ -569,6 +717,7 @@ impl Shared {
                     "lock_control" => st.settings.lock_control = v != "0" && v != "false",
                     "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
                     "host_only" => st.settings.host_only = v == "1" || v == "true",
+                    "capture_mode" => st.settings.capture_mode = crate::store::CaptureMode::parse(v),
                     "relay_primary" => st.settings.primary = v == "1" || v == "true",
                     "clear_relays" if v == "1" || v == "true" => clear_relays = true,
                     "relay" => {
@@ -592,6 +741,8 @@ impl Shared {
             }
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(windows)]
+            crate::capture::set_capture_mode(st.settings.capture_mode);
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
@@ -692,6 +843,22 @@ impl Shared {
                 Ok(reply) => Msg::AdminResp { ok: true, payload: reply },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
+            proto::ADMIN_GET_MAC => match crate::wol::local_primary_mac() {
+                Some(mac) => Msg::AdminResp { ok: true, payload: mac },
+                None => Msg::AdminResp { ok: false, payload: "no physical LAN adapter MAC found".into() },
+            },
+            proto::ADMIN_WAKE_LAN => {
+                let mut parts = payload.splitn(2, '\t');
+                let mac = parts.next().unwrap_or("").trim();
+                let bcast = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                match crate::wol::send_wol(mac, bcast) {
+                    Ok(summary) => {
+                        log!("remote WOL from {}: {summary}", from.fmt_short());
+                        Msg::AdminResp { ok: true, payload: summary }
+                    }
+                    Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                }
+            }
             _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
         }
     }
@@ -797,7 +964,8 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .unwrap_or(proto::FORM_UNKNOWN);
     let version = p.map(|p| p.version.as_str()).unwrap_or("");
     let platform = p.map_or(proto::PLATFORM_PC, |p| p.platform);
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\n", listed as u8, auto as u8)
+    let mac = st.store.get(id).map(|d| d.mac.as_str()).unwrap_or("");
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{mac}\n", listed as u8, auto as u8)
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.

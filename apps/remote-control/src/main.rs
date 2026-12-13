@@ -35,6 +35,7 @@ mod term;
 mod term_proc;
 #[cfg_attr(not(win_mac_desktop), path = "theme_settings.rs")]
 mod theme;
+mod wol;
 
 #[cfg(win_mac_desktop)]
 include!("desktop_modules.rs");
@@ -260,6 +261,8 @@ enum DesktopCmd {
     ServiceStatus,
     /// Manage the SudoVDA virtual display driver and local virtual displays.
     Vdisplay(cli::VdisplayArgs),
+    /// Wake an offline device via Wake-on-LAN (direct LAN broadcast or relayed through an online peer).
+    Wol(cli::WolArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
     /// Provision this computer from a deploy.toml config file (batch deployment).
@@ -686,6 +689,7 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         }
         DesktopCmd::ServiceStatus => install::status(),
         DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
+        DesktopCmd::Wol(a) => cli::wol(a),
         DesktopCmd::Update(a) => update::run_cli(a),
         DesktopCmd::Deploy(a) => deploy::run_cli(a),
         DesktopCmd::FixNet(a) => doctor::run_fix_net(a),

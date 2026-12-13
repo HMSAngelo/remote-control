@@ -231,6 +231,8 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(windows)]
+        crate::capture::set_capture_mode(settings.capture_mode);
         #[cfg(win_mac_desktop)]
         if opts.service
             && let Err(e) = crate::install::set_auto_start(settings.boot_online)

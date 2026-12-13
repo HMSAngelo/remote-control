@@ -8,6 +8,7 @@
 //! login and UAC screens), or when WGC fails, from DXGI desktop duplication,
 //! which draws the pointer into the image while a window is dragged.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -42,14 +43,27 @@ use crate::{
     wgc::{Agent, Wgc},
 };
 
+static CAPTURE_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Updates the active desktop capture backend preference (`auto` / `wgc` / `dxgi`).
+pub fn set_capture_mode(mode: crate::store::CaptureMode) {
+    CAPTURE_MODE.store(mode.to_u8(), Ordering::SeqCst);
+}
+
+/// Returns the active desktop capture backend preference.
+pub fn capture_mode() -> crate::store::CaptureMode {
+    crate::store::CaptureMode::from_u8(CAPTURE_MODE.load(Ordering::SeqCst))
+}
+
 /// Keep desktop/session and device errors intact across optional HDR and GPU retries.
 pub(crate) fn needs_recheck(hr: windows::core::HRESULT) -> bool {
     use windows::Win32::{Foundation::E_ACCESSDENIED, Graphics::Dxgi::{
         DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
+        DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
     }};
     matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED | DXGI_ERROR_ACCESS_LOST
-        | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+        | DXGI_ERROR_INVALID_CALL | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE | DXGI_ERROR_DEVICE_HUNG
+        | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
 }
 
 pub enum Grab {

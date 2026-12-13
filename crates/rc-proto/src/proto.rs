@@ -819,6 +819,10 @@ pub const ADMIN_GET_CONFIG: u8 = 1;
 pub const ADMIN_SET_CONFIG: u8 = 2;
 pub const ADMIN_TRIGGER_UPDATE: u8 = 3;
 pub const ADMIN_CHECK_UPDATE: u8 = 4;
+/// Relay a Wake-on-LAN Magic Packet on the peer's local LAN (`payload = "<MAC>[\t<broadcast_ip>]"`).
+pub const ADMIN_WAKE_LAN: u8 = 5;
+/// Query the peer's primary physical LAN adapter MAC address (for automatic WOL learning).
+pub const ADMIN_GET_MAC: u8 = 6;
 
 /// True when the peer is a mobile device (Android phone or tablet).
 pub fn is_mobile(platform: u8, form: u8) -> bool {

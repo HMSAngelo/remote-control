@@ -520,6 +520,13 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     if rtt > 240.0 {
                         spawn_rtt_settle(conn.clone());
                     }
+                    let need_mac = {
+                        let st = sh.st.lock().unwrap();
+                        st.store.get(&id).is_some_and(|d| !d.phone && d.mac.is_empty())
+                    };
+                    if need_mac {
+                        spawn_learn_mac(sh.clone(), id, conn.clone());
+                    }
                 }
                 sh.changed();
                 if done {
@@ -664,6 +671,34 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
 fn departed(conn: &Connection) -> bool {
     matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
         if c.error_code.into_inner() == u64::from(net::CLOSE_STOPPED) || &c.reason[..] == b"forgotten")
+}
+
+/// Queries a saved online PC's primary physical MAC address over the
+/// authenticated admin channel once so Wake-on-LAN works without manual setup.
+fn spawn_learn_mac(sh: Arc<Shared>, id: EndpointId, conn: Connection) {
+    tokio::spawn(async move {
+        let Ok((true, raw)) = meet::ask_admin(&conn, proto::ADMIN_GET_MAC, String::new(), Duration::from_secs(5)).await else {
+            return;
+        };
+        let Some(mac) = crate::wol::normalize_mac(&raw) else {
+            return;
+        };
+        let mut changed = false;
+        {
+            let mut st = sh.st.lock().unwrap();
+            if let Some(d) = st.store.get_mut(&id)
+                && d.mac != mac
+            {
+                d.mac = mac.clone();
+                sh.save(&mut st);
+                changed = true;
+            }
+        }
+        if changed {
+            log!("learned WOL MAC for {}: {mac}", id.fmt_short());
+            sh.changed();
+        }
+    });
 }
 
 /// Sends a short burst of 1-byte QUIC datagrams on a meet connection when RTT is

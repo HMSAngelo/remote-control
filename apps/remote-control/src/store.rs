@@ -31,11 +31,59 @@ pub struct Device {
     pub phone: bool,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
+    /// Primary physical NIC MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN (empty if unknown).
+    pub mac: String,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0, mac: String::new() }
+    }
+}
+
+/// Desktop capture backend preference on Windows hosts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Automatic (default): WGC on user desktop with DXGI fallback.
+    #[default]
+    Auto,
+    /// Prefer Windows.Graphics.Capture (optimal for Lossless Scaling / FSR 3 FG / Composed Flip).
+    Wgc,
+    /// Force DXGI Desktop Duplication on user desktop.
+    Dxgi,
+}
+
+impl CaptureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureMode::Auto => "auto",
+            CaptureMode::Wgc => "wgc",
+            CaptureMode::Dxgi => "dxgi",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wgc" => CaptureMode::Wgc,
+            "dxgi" => CaptureMode::Dxgi,
+            _ => CaptureMode::Auto,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            CaptureMode::Auto => 0,
+            CaptureMode::Wgc => 1,
+            CaptureMode::Dxgi => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CaptureMode::Wgc,
+            2 => CaptureMode::Dxgi,
+            _ => CaptureMode::Auto,
+        }
     }
 }
 
@@ -52,7 +100,7 @@ pub fn settings_path(key: &Path) -> PathBuf {
     key.with_file_name("settings.txt")
 }
 
-const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone), name, relay addresses, addresses";
+const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone), name, relay addresses, addresses, [mac]";
 
 /// Names go in a tab-separated line.
 pub fn clean(name: &str) -> String {
@@ -252,6 +300,7 @@ impl Store {
                     tell: flags.contains('t'),
                     phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
                     form,
+                    mac: f.get(5).and_then(|s| crate::wol::normalize_mac(s)).unwrap_or_default(),
                 }
             } else {
                 if flags.contains('s') {
@@ -291,7 +340,12 @@ impl Store {
             );
             let addrs: Vec<String> = d.addrs.iter().map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
-            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
+            let mac = crate::wol::normalize_mac(&d.mac).unwrap_or_default();
+            if mac.is_empty() {
+                text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
+            } else {
+                text += &format!("{}\t{flags}\t{}\t{relay}\t{}\t{mac}\n", d.id, clean(&d.name), addrs.join(","));
+            }
         }
         write_atomic(&self.path, text.as_bytes())
     }
@@ -391,6 +445,8 @@ pub struct Settings {
     /// key (Mac habits: ⌘C copies). Off: the keys go where they sit, ⌘ is the
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
+    /// Windows desktop capture backend preference (auto / wgc / dxgi).
+    pub capture_mode: CaptureMode,
 }
 
 impl Default for Settings {
@@ -412,6 +468,7 @@ impl Default for Settings {
             fleet_mode: false,
             ai_admin: true,
             cmd_as_ctrl: false,
+            capture_mode: CaptureMode::Auto,
         }
     }
 }
@@ -451,6 +508,7 @@ impl Settings {
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
+                    Some(("capture_mode", v)) => s.capture_mode = CaptureMode::parse(v),
                     _ => {}
                 }
             }
@@ -466,7 +524,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\ncapture_mode={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -480,6 +538,7 @@ impl Settings {
             self.fleet_mode as u8,
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
+            self.capture_mode.as_str(),
         );
         write_atomic(path, text.as_bytes())
     }
@@ -548,6 +607,7 @@ mod tests {
             let d = s.add(id(1));
             d.name = "书房\t台式机\n".into();
             d.auto_accept = true;
+            d.mac = "aa-bb-cc-dd-ee-ff".into();
         }
         {
             let d = s.add(id(2));
@@ -565,6 +625,8 @@ mod tests {
         assert_eq!(t.devices[1..], s.devices[1..]);
         assert_eq!(t.get(&id(1)).unwrap().name, "书房 台式机");
         assert!(t.get(&id(1)).unwrap().auto_accept);
+        assert_eq!(t.get(&id(1)).unwrap().mac, "AA:BB:CC:DD:EE:FF");
+        assert!(t.get(&id(2)).unwrap().mac.is_empty());
         assert!(t.get(&id(3)).is_none() && t.is_forgotten(&id(3)));
         assert_eq!(t.listed().count(), 2);
         let _ = std::fs::remove_dir_all(dir);
@@ -697,6 +759,7 @@ mod tests {
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,
+            capture_mode: CaptureMode::Wgc,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
