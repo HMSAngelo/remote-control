@@ -285,6 +285,8 @@ Settings (as on the Settings page; the ones not given stay as they are):
   name <name>          this computer's name (\"\" for the computer name)
   language auto|zh|en
   capture auto|wgc|dxgi Windows capture backend (auto = WGC + DXGI fallback; wgc = optimal for Lossless Scaling / FSR 3 FG; dxgi = DXGI Desktop Duplication)
+  dlss-fg on|off       force DWM Composed Flip during Windows streaming to capture NVIDIA DLSS 3/4 (RTX 50 MFG) frames (off by default)
+  bypass-proxy on|off  bypass local system/env proxy, Clash/Mihomo/sing-box TUN adapters, and Fake-IP DNS (on by default)
   mac <id>=<MAC>       bind or clear a saved device's Wake-on-LAN MAC address (e.g. `<device-id>=AA:BB:CC:DD:EE:FF`)
   boot on|off          start with Windows (background service)
   lock on|off          lock screen control (background service)
@@ -414,10 +416,10 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 };
                 devices.push((format!("mac {}", id.fmt_short()), format!("set-mac\t{id}\t{norm}")));
             }
-            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" | "ai-admin" => {
+            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" | "ai-admin" | "dlss-fg" | "bypass-proxy" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, capture, mac, boot, lock, awake, host-only, fleet, ai-admin)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, capture, dlss-fg, bypass-proxy, mac, boot, lock, awake, host-only, fleet, ai-admin)"),
         }
     }
     relays.reverse();
@@ -842,6 +844,7 @@ mod tests {
         assert_eq!(lines(&["lan", "on", "language", "en", "name", ""]), ["set-name\t", "set\tlan\t1", "set-language\ten"]);
         assert_eq!(lines(&["capture", "wgc"]), ["set-capture\twgc"]);
         assert_eq!(lines(&["capture", "dxgi"]), ["set-capture\tdxgi"]);
+        assert_eq!(lines(&["dlss-fg", "on", "bypass-proxy", "off"]), ["set\tdlss-fg\t1", "set\tbypass-proxy\t0"]);
         let mac_id = iroh::SecretKey::from_bytes(&[33u8; 32]).public();
         assert_eq!(
             lines(&["mac", &format!("{mac_id}=aa-bb-cc-dd-ee-ff")]),

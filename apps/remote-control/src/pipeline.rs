@@ -661,6 +661,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // The capture agent between captures, moved to the next target instead of
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
+    let mut composed_flip: Option<crate::composed_flip::ComposedFlipGuard> = None;
     let mut result = Ok(());
     let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
@@ -671,7 +672,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             previous = generation;
         }
         let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
-            &mut previous_desktop, &mut parked, generation, &mut recovery) else { continue };
+            &mut previous_desktop, &mut parked, &mut composed_flip, generation, &mut recovery) else { continue };
         if !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) { continue; }
         parked = None;
         let now = Instant::now();
@@ -1229,6 +1230,7 @@ fn run_once(
     cached_gpu: &mut Option<Gpu>,
     previous_desktop: &mut Option<String>,
     parked: &mut Option<crate::wgc::Agent>,
+    composed_flip: &mut Option<crate::composed_flip::ComposedFlipGuard>,
     generation: u64,
     recovery: &mut Recovery,
 ) -> Result<()> {
@@ -1274,6 +1276,14 @@ fn run_once(
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
     let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+    if users_desktop && crate::composed_flip::is_enabled() {
+        match composed_flip.as_ref() {
+            Some(g) => g.move_to(rect.left, rect.top),
+            None => *composed_flip = Some(crate::composed_flip::ComposedFlipGuard::start(rect.left, rect.top)),
+        }
+    } else if composed_flip.is_some() {
+        *composed_flip = None;
+    }
     let backend = if !bound && target_hwnd != 0 && users_desktop {
         if !crate::winlist::is_window_capturable(target_hwnd) {
             if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
@@ -1536,6 +1546,7 @@ fn stream(
     let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
     let active_capture_mode = crate::capture::capture_mode();
+    let active_dlss_fg = crate::composed_flip::is_enabled();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
         if !sh.output.permits(generation) { return Ok(Next::Capture); }
@@ -1574,6 +1585,7 @@ fn stream(
             if crate::desktop::switched()
                 || crate::monitors::should_reopen(&sh.monitors)
                 || crate::capture::capture_mode() != active_capture_mode
+                || crate::composed_flip::is_enabled() != active_dlss_fg
             {
                 return Ok(Next::Capture);
             }

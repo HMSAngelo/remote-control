@@ -9,4 +9,4 @@ mod udp;
 
 pub use self::ip_family::IpFamily;
 #[cfg(not(wasm_browser))]
-pub use self::udp::{UdpSender, UdpSocket};
+pub use self::udp::{UdpSender, UdpSocket, bypass_interface, set_bypass_interface};

@@ -480,8 +480,12 @@ impl host::LobbyApp for App {
         if let Some(res) = self.net_check.take_fix_done() {
             match res {
                 Ok(msg) => {
+                    #[cfg(windows)]
+                    let _ = crate::composed_flip::refresh_mpo_cache();
                     self.toast(Tone::Ok, msg);
-                    self.start_net_check(&ctx, &snap, None, None);
+                    if self.net_check.has_report() {
+                        self.start_net_check(&ctx, &snap, None, None);
+                    }
                 }
                 Err(err) => {
                     self.toast(Tone::Warn, err);

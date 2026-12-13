@@ -585,28 +585,55 @@ impl Node {
     }
 
     pub(super) fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
-        let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings, &st.relay_active);
-        #[cfg(win_mac_desktop)]
-        let before_boot = st.settings.boot_online;
-        f(&mut st.settings);
-        #[cfg(win_mac_desktop)]
-        crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(windows)]
-        crate::capture::set_capture_mode(st.settings.capture_mode);
-        crate::i18n::set_pref(st.settings.language);
-        #[cfg(win_mac_desktop)]
-        crate::theme::set_pref(st.settings.theme);
-        #[cfg(win_mac_desktop)]
-        crate::theme::set_axes(st.settings.theme_axes);
-        #[cfg(win_mac_desktop)]
-        if self.sh.opts.service
-            && before_boot != st.settings.boot_online
-            && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
-        {
-            log!("set auto start: {e:#}");
+        let bypass_pin_changed = {
+            let mut st = self.sh.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            #[cfg(win_mac_desktop)]
+            let before_boot = st.settings.boot_online;
+            let before_bypass = st.settings.bypass_proxy;
+            f(&mut st.settings);
+            #[cfg(win_mac_desktop)]
+            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(windows)]
+            {
+                crate::capture::set_capture_mode(st.settings.capture_mode);
+                crate::composed_flip::set_enabled(st.settings.dlss_fg_capture);
+            }
+            let pin_changed = if before_bypass != st.settings.bypass_proxy {
+                crate::proxy_bypass::set_enabled(st.settings.bypass_proxy)
+            } else {
+                false
+            };
+            crate::i18n::set_pref(st.settings.language);
+            #[cfg(win_mac_desktop)]
+            crate::theme::set_pref(st.settings.theme);
+            #[cfg(win_mac_desktop)]
+            crate::theme::set_axes(st.settings.theme_axes);
+            #[cfg(win_mac_desktop)]
+            if self.sh.opts.service
+                && before_boot != st.settings.boot_online
+                && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
+            {
+                log!("set auto start: {e:#}");
+            }
+            self.sh.settings_changed(&mut st, before);
+            pin_changed
+        };
+        if bypass_pin_changed {
+            let sh = self.sh.clone();
+            self.sh.rt.spawn(async move {
+                let busy = {
+                    let st = sh.st.lock().unwrap();
+                    st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
+                };
+                if !busy {
+                    let detoured = net::effective_ipv6_detour().is_some();
+                    if let Err(e) = super::lifecycle::renew(&sh, detoured).await {
+                        log!("proxy-bypass renew endpoint: {e:#}");
+                    }
+                }
+            });
         }
-        self.sh.settings_changed(&mut st, before);
         String::new()
     }
 }

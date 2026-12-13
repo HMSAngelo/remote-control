@@ -76,6 +76,8 @@ pub enum FixAction {
     /// Toggle app setting without elevation and re-test.
     EnablePublicRelays,
     EnableLanDiscovery,
+    EnableDlssFg,
+    EnableBypassProxy,
     /// Elevated system fix (`fix-net`), then auto re-test.
     EnableIpv6 {
         adapter_name: Option<String>,
@@ -83,6 +85,8 @@ pub enum FixAction {
     },
     AllowFirewall,
     SetPrivateNetwork,
+    DisableMpo,
+    EnableMpo,
     /// External / guided actions.
     CopyText {
         label_zh: &'static str,
@@ -105,9 +109,13 @@ impl FixAction {
         match self {
             FixAction::EnablePublicRelays => tr("开启公网辅助连接", "Enable Public Assist"),
             FixAction::EnableLanDiscovery => tr("开启局域网发现", "Enable LAN Discovery"),
+            FixAction::EnableDlssFg => tr("开启 DLSS 3/4 捕获", "Enable DLSS 3/4 Capture"),
+            FixAction::EnableBypassProxy => tr("开启绕过本地代理", "Enable Proxy Bypass"),
             FixAction::EnableIpv6 { .. } => tr("一键开启 IPv6", "Enable IPv6"),
             FixAction::AllowFirewall => tr("一键放行防火墙", "Allow in Firewall"),
             FixAction::SetPrivateNetwork => tr("一键切为专用网络", "Switch to Private Network"),
+            FixAction::DisableMpo => tr("一键禁用 MPO", "Disable MPO"),
+            FixAction::EnableMpo => tr("恢复默认 MPO", "Restore MPO"),
             FixAction::CopyText { label_zh, label_en, .. } => tr(label_zh, label_en),
             FixAction::OpenUrl { label_zh, label_en, .. } => tr(label_zh, label_en),
             FixAction::OpenNetworkAdapters => tr("打开网络连接", "Open Network Adapters"),
@@ -119,7 +127,11 @@ impl FixAction {
     pub fn needs_admin(&self) -> bool {
         matches!(
             self,
-            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork
+            FixAction::EnableIpv6 { .. }
+                | FixAction::AllowFirewall
+                | FixAction::SetPrivateNetwork
+                | FixAction::DisableMpo
+                | FixAction::EnableMpo
         )
     }
 }
@@ -236,6 +248,10 @@ pub enum FixNetCmd {
         fix_registry: bool,
     },
     SetPrivateNetwork,
+    /// Disable Windows DWM Multiplane Overlays (OverlayTestMode=5) for DLSS 3/4 FG capture.
+    DisableMpo,
+    /// Restore default Windows DWM Multiplane Overlays (remove OverlayTestMode).
+    EnableMpo,
 }
 
 /// Runs `remote-control doctor` from CLI and prints the bilingual report.
@@ -244,7 +260,11 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
     let settings = store::Settings::load(&store::settings_path(&key));
     crate::i18n::set_pref(settings.language);
     #[cfg(windows)]
-    crate::capture::set_capture_mode(settings.capture_mode);
+    {
+        crate::capture::set_capture_mode(settings.capture_mode);
+        crate::composed_flip::set_enabled(settings.dlss_fg_capture);
+    }
+    let _ = crate::proxy_bypass::set_enabled(settings.bypass_proxy);
     println!(
         "{}",
         tr(
@@ -272,6 +292,8 @@ pub fn run_fix_net(args: FixNetArgs) -> Result<()> {
             fix_enable_ipv6(adapter.as_deref(), fix_registry)
         }
         FixNetCmd::SetPrivateNetwork => fix_set_private_network(),
+        FixNetCmd::DisableMpo => fix_set_mpo(true),
+        FixNetCmd::EnableMpo => fix_set_mpo(false),
     };
     if let Some(path) = args.report {
         let text = match &res {
@@ -286,6 +308,11 @@ pub fn run_fix_net(args: FixNetArgs) -> Result<()> {
 /// Launches `remote-control fix-net` elevated via UAC and returns the result message.
 #[cfg(windows)]
 pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
+    if matches!(action, FixAction::DisableMpo | FixAction::EnableMpo)
+        && let Ok(msg) = fix_set_mpo(matches!(action, FixAction::DisableMpo))
+    {
+        return Ok(msg);
+    }
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -304,6 +331,8 @@ pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
     let sub = match action {
         FixAction::AllowFirewall => "allow-firewall".to_string(),
         FixAction::SetPrivateNetwork => "set-private-network".to_string(),
+        FixAction::DisableMpo => "disable-mpo".to_string(),
+        FixAction::EnableMpo => "enable-mpo".to_string(),
         FixAction::EnableIpv6 { adapter_name, fix_registry } => {
             let mut s = "enable-ipv6".to_string();
             if let Some(name) = adapter_name {
@@ -450,6 +479,7 @@ enum NetProfileState {
 struct FrameGenEnv {
     hags_enabled: Option<bool>,
     mpo_disabled: bool,
+    dlss_fg_capture: bool,
     capture_mode: crate::store::CaptureMode,
 }
 
@@ -474,6 +504,7 @@ struct LocalEnv {
     firewall: FirewallState,
     net_profile: NetProfileState,
     router_url: Option<String>,
+    bypass_snap: crate::proxy_bypass::BypassSnapshot,
     #[cfg(windows)]
     fg_env: Option<FrameGenEnv>,
 }
@@ -520,7 +551,10 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let distinct_host_count = distinct_hosts.len();
 
     let gw_v4 = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
-    let has_v6_detour = local.ipv6_detour.is_some();
+    let has_v6_detour = local.ipv6_detour.is_some()
+        && !(local.ipv6_detour_tun.is_some()
+            && local.bypass_snap.pinned
+            && local.bypass_snap.v6_if_index != 0);
     let (dns_anomaly, net_report, router_url) = tokio::join!(
         probes::check_dns_anomaly(&all_probe_urls),
         probes::net_report(&all_probe_urls, rc_relay::tls::ca(), has_v6_detour),
@@ -1019,6 +1053,10 @@ fn inspect_local_env() -> LocalEnv {
         (None, None)
     };
 
+    crate::proxy_bypass::ensure_initialized();
+    let _ = crate::proxy_bypass::refresh();
+    let bypass_snap = crate::proxy_bypass::snapshot();
+
     LocalEnv {
         egress_v4,
         egress_adapter,
@@ -1035,6 +1073,7 @@ fn inspect_local_env() -> LocalEnv {
         firewall: check_firewall_state(),
         net_profile: check_network_profile_state(),
         router_url: None,
+        bypass_snap,
         #[cfg(windows)]
         fg_env: Some(inspect_frame_gen_env()),
     }
@@ -1047,14 +1086,11 @@ fn inspect_frame_gen_env() -> FrameGenEnv {
         .ok()
         .and_then(|k| k.get_value::<u32, _>("HwSchMode").ok())
         .map(|v| v == 2);
-    let mpo_disabled = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SOFTWARE\Microsoft\Windows\Dwm")
-        .ok()
-        .and_then(|k| k.get_value::<u32, _>("OverlayTestMode").ok())
-        .is_some_and(|v| v == 5);
+    let mpo_disabled = crate::composed_flip::is_mpo_disabled();
     FrameGenEnv {
         hags_enabled,
         mpo_disabled,
+        dlss_fg_capture: crate::composed_flip::is_enabled(),
         capture_mode: crate::capture::capture_mode(),
     }
 }
@@ -1773,6 +1809,11 @@ fn fix_set_private_network() -> Result<String> {
     Ok(tr("已切换为专用网络", "Switched network profile to Private").into())
 }
 
+#[cfg(windows)]
+fn fix_set_mpo(disable: bool) -> Result<String> {
+    crate::composed_flip::set_mpo_disabled(disable)
+}
+
 // ---------------------------------------------------------------------------
 // macOS: the system checks and fixes the report uses
 // ---------------------------------------------------------------------------
@@ -1861,6 +1902,11 @@ fn fix_enable_ipv6(_adapter: Option<&str>, _fix_registry: bool) -> Result<String
 
 #[cfg(target_os = "macos")]
 fn fix_set_private_network() -> Result<String> {
+    Err(anyhow!("not available on this system"))
+}
+
+#[cfg(target_os = "macos")]
+fn fix_set_mpo(_disable: bool) -> Result<String> {
     Err(anyhow!("not available on this system"))
 }
 
@@ -1960,7 +2006,45 @@ fn build_report(
     }
 
     // 2. Proxy / TUN / Virtual LAN
-    if local.tun_adapter_name.is_some() || fake_ip.is_some() {
+    if (local.tun_adapter_name.is_some() || fake_ip.is_some()) && local.bypass_snap.pinned {
+        let tun_name = local
+            .tun_adapter_name
+            .as_deref()
+            .or(local.bypass_snap.tun_detected.as_deref())
+            .unwrap_or("TUN");
+        let phys = local
+            .bypass_snap
+            .physical_adapter
+            .as_deref()
+            .unwrap_or_else(|| tr("物理网卡", "physical NIC"));
+        let detail = if let Some((host, ip)) = &fake_ip {
+            if is_en() {
+                format!("TUN \"{tun_name}\" active (system DNS gave Fake-IP {host}->{ip}); pinned to \"{phys}\" with direct physical-NIC DNS")
+            } else {
+                format!("检测到 TUN「{tun_name}」（系统 DNS 返回 Fake-IP {host}->{ip}）；已内核绑定物理网卡「{phys}」并直连 DNS")
+            }
+        } else if is_en() {
+            format!("TUN \"{tun_name}\" active; UDP/TCP sockets are pinned to physical NIC \"{phys}\" via IP_UNICAST_IF")
+        } else {
+            format!("检测到 TUN「{tun_name}」；UDP/TCP 套接字已通过 IP_UNICAST_IF 绑定物理网卡「{phys}」直出")
+        };
+        items.push(CheckItem {
+            id: "proxy",
+            level: if udp_v4 || udp_v6 || has_working_own_relay || has_working_pub_relay {
+                Level::Ok
+            } else {
+                Level::Info
+            },
+            title: tr(
+                "检测到代理 TUN，内置绕过已生效",
+                "Proxy TUN detected — built-in bypass active",
+            )
+            .into(),
+            detail,
+            guidance: String::new(),
+            actions: Vec::new(),
+        });
+    } else if local.tun_adapter_name.is_some() || fake_ip.is_some() {
         let mut detail_parts = Vec::new();
         if let Some(name) = &local.tun_adapter_name {
             detail_parts.push(if is_en() {
@@ -2017,17 +2101,22 @@ fn build_report(
             )
             .into()
         };
+        let mut actions = Vec::new();
+        if !local.bypass_snap.enabled {
+            actions.push(FixAction::EnableBypassProxy);
+        }
+        actions.push(FixAction::CopyText {
+            label_zh: "复制 Clash 直连规则",
+            label_en: "Copy Clash Direct Rule",
+            text: CLASH_DIRECT_RULE.into(),
+        });
         items.push(CheckItem {
             id: "proxy",
             level: Level::Warn,
             title: title.into(),
             detail: detail_parts.join(if is_en() { "; " } else { "；" }),
             guidance,
-            actions: vec![FixAction::CopyText {
-                label_zh: "复制 Clash 直连规则",
-                label_en: "Copy Clash Direct Rule",
-                text: CLASH_DIRECT_RULE.into(),
-            }],
+            actions,
         });
     } else if let Some(split_name) = &local.split_tun_adapter_name {
         let extra = if !local.virtual_lans.is_empty() {
@@ -2530,7 +2619,11 @@ fn build_report(
                 FixAction::OpenNetworkAdapters,
             ],
         });
-    } else if let Some(src) = local.ipv6_detour {
+    } else if let Some(src) = local.ipv6_detour
+        && !(local.ipv6_detour_tun.is_some()
+            && local.bypass_snap.pinned
+            && local.bypass_snap.v6_if_index != 0)
+    {
         if let Some(tun_name) = &local.ipv6_detour_tun {
             items.push(CheckItem {
                 id: "ipv6",
@@ -3150,9 +3243,13 @@ fn build_report(
                 a,
                 FixAction::EnablePublicRelays
                     | FixAction::EnableLanDiscovery
+                    | FixAction::EnableDlssFg
+                    | FixAction::EnableBypassProxy
                     | FixAction::EnableIpv6 { .. }
                     | FixAction::AllowFirewall
                     | FixAction::SetPrivateNetwork
+                    | FixAction::DisableMpo
+                    | FixAction::EnableMpo
             )
         };
     let fixable_err_count = items
@@ -3233,8 +3330,6 @@ fn build_report(
 
     #[cfg(windows)]
     if let Some(fg) = &local.fg_env {
-        const DISABLE_MPO_CMD: &str =
-            r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\Dwm" /v OverlayTestMode /t REG_DWORD /d 5 /f"#;
         let hags_str = match fg.hags_enabled {
             Some(true) => tr("已开启", "Enabled"),
             Some(false) => tr("未开启", "Disabled"),
@@ -3245,15 +3340,20 @@ fn build_report(
         } else {
             tr("默认启用 (Independent Flip)", "Default (Independent Flip)")
         };
+        let dlss_str = if fg.dlss_fg_capture {
+            tr("已开启", "Enabled")
+        } else {
+            tr("未开启", "Off")
+        };
         let wgc_active = fg.capture_mode != crate::store::CaptureMode::Dxgi;
         let detail = if is_en() {
             format!(
-                "Capture backend: {} · HAGS: {hags_str} · DWM MPO: {mpo_str} · 240Hz / 3-buffer WGC ready",
+                "Capture backend: {} · DLSS 3/4 Composed Flip: {dlss_str} · HAGS: {hags_str} · DWM MPO: {mpo_str} · 240Hz / 3-buffer WGC ready",
                 fg.capture_mode.as_str().to_uppercase()
             )
         } else {
             format!(
-                "捕获后端：{} · HAGS 硬件加速：{hags_str} · DWM MPO：{mpo_str} · 已启用 240Hz 三缓冲 WGC",
+                "捕获后端：{} · DLSS 3/4 Composed Flip：{dlss_str} · HAGS：{hags_str} · DWM MPO：{mpo_str} · 240Hz 三缓冲 WGC 就绪",
                 fg.capture_mode.as_str().to_uppercase()
             )
         };
@@ -3267,34 +3367,49 @@ fn build_report(
                 .into(),
                 Vec::new(),
             )
-        } else if fg.mpo_disabled {
+        } else if fg.dlss_fg_capture && fg.mpo_disabled {
             (
-                tr("帧生成与 240Hz 捕获已就绪", "Frame Gen & 240Hz Capture Ready").into(),
+                tr("帧生成与 DLSS 3/4 捕获已完全就绪", "Frame Gen & DLSS 3/4 Capture Fully Ready").into(),
                 tr(
-                    "Lossless Scaling / FSR 3 FG 可直接捕获；游戏设为无边框窗口时 DLSS 3/4 帧生成亦可通过 DWM Composed Flip 捕获。",
-                    "Lossless Scaling & FSR 3 FG capture natively; borderless windowed games can also capture DLSS 3/4 FG via DWM Composed Flip.",
+                    "Lossless Scaling / FSR 3 FG 可直接捕获；内置 Composed Flip 与禁用 MPO 已全部就绪，无边框窗口下可稳定捕获 NVIDIA DLSS 3/4（含 RTX 50 多帧生成）画面。",
+                    "Lossless Scaling & FSR 3 FG capture natively; built-in Composed Flip + disabled MPO are active for NVIDIA DLSS 3/4 (incl. RTX 50 MFG) in borderless games.",
                 )
                 .into(),
                 Vec::new(),
             )
         } else {
+            let mut actions = Vec::new();
+            if !fg.dlss_fg_capture {
+                actions.push(FixAction::EnableDlssFg);
+            }
+            if !fg.mpo_disabled {
+                actions.push(FixAction::DisableMpo);
+            }
+            let guidance = if fg.dlss_fg_capture {
+                tr(
+                    "内置 DLSS 3/4 Composed Flip 锚点已开启（虚拟屏可立即生效；物理屏建议点击下方一键禁用 MPO 并重启电脑，彻底绕过硬件叠加层）。",
+                    "Built-in DLSS 3/4 Composed Flip anchor is active (instant on virtual displays; on physical monitors, click Disable MPO below and reboot for full effect).",
+                )
+            } else if fg.mpo_disabled {
+                tr(
+                    "DWM MPO 已禁用；如需捕获 NVIDIA DLSS 3/4（含 RTX 50 多帧生成）插帧画面，点击下方开启内置 DLSS 3/4 Composed Flip 捕获，并将游戏设为无边框窗口。",
+                    "DWM MPO is disabled; click below to enable built-in DLSS 3/4 Composed Flip capture and run games in Borderless Windowed mode.",
+                )
+            } else {
+                tr(
+                    "Lossless Scaling 与 FSR 3 帧生成已开箱即用；如需捕获 NVIDIA DLSS 3/4（含 RTX 50 多帧生成），请点击下方开启内置 DLSS 3/4 捕获并一键禁用 MPO（重启后生效），游戏设为无边框窗口。",
+                    "Lossless Scaling & FSR 3 FG work out of the box. For NVIDIA DLSS 3/4 (incl. RTX 50 MFG), enable built-in DLSS 3/4 capture and Disable MPO below (reboot required), using Borderless Windowed mode.",
+                )
+            };
             (
                 tr("高刷与帧生成捕获状态（LSFG / FSR 3 就绪）", "High-Hz & Frame Gen Capture (LSFG / FSR 3 Ready)").into(),
-                tr(
-                    "Lossless Scaling 与 FSR 3 帧生成已开箱即用；若需捕获 NVIDIA DLSS 3/4 帧生成（避免绕过 DWM 硬件叠加层），请将游戏设为无边框窗口，并以管理员身份执行下方禁用 MPO 命令后重启电脑。",
-                    "Lossless Scaling and FSR 3 FG work out of the box. To capture NVIDIA DLSS 3/4 FG (bypassing hardware MPO flip queue), use Borderless Windowed mode and run the disable-MPO command as Administrator, then reboot.",
-                )
-                .into(),
-                vec![FixAction::CopyText {
-                    label_zh: "复制禁用 MPO 命令",
-                    label_en: "Copy Disable-MPO Cmd",
-                    text: DISABLE_MPO_CMD.into(),
-                }],
+                guidance.into(),
+                actions,
             )
         };
         items.push(CheckItem {
             id: "frame_gen",
-            level: if wgc_active && fg.mpo_disabled { Level::Ok } else { Level::Info },
+            level: if wgc_active && fg.dlss_fg_capture && fg.mpo_disabled { Level::Ok } else { Level::Info },
             title,
             detail,
             guidance,
@@ -3335,14 +3450,17 @@ fn build_report(
         local.all_global_v6.len()
     ));
     raw_lines.push(format!(
-        "proxy=sys_proxy:{:?} sys_brand:{:?} tun:{:?} split_tun:{:?} fake_ip:{:?} dns_sinkhole:{:?} vlans:[{}]",
+        "proxy=sys_proxy:{:?} sys_brand:{:?} tun:{:?} split_tun:{:?} fake_ip:{:?} dns_sinkhole:{:?} vlans:[{}] bypass_enabled:{} bypass_pinned:{} bypass_nic:{:?}",
         local.system_proxy,
         local.system_proxy.as_deref().and_then(identify_system_proxy_brand),
         local.tun_adapter_name,
         local.split_tun_adapter_name,
         fake_ip.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
         dns_sinkhole.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
-        local.virtual_lans.join(",")
+        local.virtual_lans.join(","),
+        local.bypass_snap.enabled,
+        local.bypass_snap.pinned,
+        local.bypass_snap.physical_adapter,
     ));
     if let Some(rep) = net_report {
         raw_lines.push(format!(
@@ -3397,8 +3515,9 @@ fn build_report(
     #[cfg(windows)]
     if let Some(fg) = &local.fg_env {
         raw_lines.push(format!(
-            "capture_and_fg=mode:{} hags:{:?} mpo_disabled:{}",
+            "capture_and_fg=mode:{} dlss_fg_capture:{} hags:{:?} mpo_disabled:{}",
             fg.capture_mode.as_str(),
+            fg.dlss_fg_capture,
             fg.hags_enabled,
             fg.mpo_disabled
         ));
@@ -4096,21 +4215,60 @@ mod tests {
         local.fg_env = Some(FrameGenEnv {
             hags_enabled: Some(true),
             mpo_disabled: false,
+            dlss_fg_capture: false,
             capture_mode: crate::store::CaptureMode::Auto,
         });
         let rep = build_report(&input, &local, None, None, 0, &[], None, None, 10);
         let fg = rep.items.iter().find(|i| i.id == "frame_gen").expect("frame_gen item");
         assert_eq!(fg.level, Level::Info);
-        assert!(fg.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text.contains("OverlayTestMode"))));
+        assert!(fg.actions.contains(&FixAction::EnableDlssFg));
+        assert!(fg.actions.contains(&FixAction::DisableMpo));
 
         local.fg_env = Some(FrameGenEnv {
             hags_enabled: Some(true),
             mpo_disabled: true,
+            dlss_fg_capture: true,
             capture_mode: crate::store::CaptureMode::Wgc,
         });
         let rep2 = build_report(&input, &local, None, None, 0, &[], None, None, 10);
         let fg2 = rep2.items.iter().find(|i| i.id == "frame_gen").expect("frame_gen item");
         assert_eq!(fg2.level, Level::Ok);
         assert!(fg2.actions.is_empty());
+    }
+
+    #[test]
+    fn proxy_bypass_active_report_reflects_physical_nic_pinning() {
+        let input = DoctorInput { public_relays: true, lan_visible: true, own_relays: vec![] };
+        let mut local = LocalEnv::default();
+        local.tun_adapter_name = Some("Meta (Wintun)".into());
+        local.bypass_snap = crate::proxy_bypass::BypassSnapshot {
+            enabled: true,
+            tun_detected: Some("Meta (Wintun)".into()),
+            sys_proxy_detected: None,
+            env_proxy_detected: None,
+            physical_adapter: Some("WLAN".into()),
+            v4_if_index: 12,
+            v6_if_index: 0,
+            pinned: true,
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        let rep = build_report(
+            &input,
+            &local,
+            Some(DnsAnomaly::FakeIp {
+                host: "aps1-1.relay.n0.iroh.link".into(),
+                ip: Ipv4Addr::new(198, 18, 0, 12),
+            }),
+            Some(&nr),
+            2,
+            &[],
+            None,
+            None,
+            40,
+        );
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").expect("proxy item");
+        assert_eq!(proxy.level, Level::Ok);
+        assert!(proxy.detail.contains("WLAN"));
     }
 }

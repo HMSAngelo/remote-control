@@ -138,7 +138,18 @@ async fn bind(b: iroh::endpoint::Builder, relays: &Relays) -> Result<Endpoint> {
 #[cfg(all(test, windows))]
 pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 
+/// Like `ipv6_detour()`, except when built-in TUN bypass is actively pinning
+/// IPv6 UDP sockets to a physical NIC holding a global IPv6 address (so the
+/// local TUN adapter's IPv6 detour is bypassed and IPv6 direct stays active).
+pub fn effective_ipv6_detour() -> Option<std::net::Ipv6Addr> {
+    if crate::proxy_bypass::active_tun_bypass() && crate::proxy_bypass::snapshot().v6_if_index != 0 {
+        return None;
+    }
+    ipv6_detour()
+}
+
 fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
+    crate::proxy_bypass::ensure_initialized();
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(node_protocols())
@@ -149,7 +160,7 @@ fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint:
     if std::env::var_os(POOLED_CLI_TEST_CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return b.clear_ip_transports().bind_addr("127.0.0.1:0").expect("loopback test bind address");
     }
-    match ipv6_detour() {
+    match effective_ipv6_detour() {
         Some(src) => {
             log!("IPv6 to the internet leaves from {src}, not a public address of this computer (a gateway in between, such as a proxy router): no IPv6 for direct connections");
             b.clear_ip_transports().bind_addr("0.0.0.0:0").expect("valid bind address")

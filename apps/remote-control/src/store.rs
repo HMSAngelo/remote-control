@@ -447,6 +447,10 @@ pub struct Settings {
     pub cmd_as_ctrl: bool,
     /// Windows desktop capture backend preference (auto / wgc / dxgi).
     pub capture_mode: CaptureMode,
+    /// Force DWM Composed Flip during Windows streaming to capture NVIDIA DLSS 3/4 (MFG) frames.
+    pub dlss_fg_capture: bool,
+    /// Bypass local HTTP/System proxy, Clash/Mihomo/sing-box TUN adapters, and Fake-IP DNS hijacking.
+    pub bypass_proxy: bool,
 }
 
 impl Default for Settings {
@@ -469,6 +473,8 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             capture_mode: CaptureMode::Auto,
+            dlss_fg_capture: false,
+            bypass_proxy: true,
         }
     }
 }
@@ -509,6 +515,8 @@ impl Settings {
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
                     Some(("capture_mode", v)) => s.capture_mode = CaptureMode::parse(v),
+                    Some(("dlss_fg_capture", v)) => s.dlss_fg_capture = v.trim() == "1",
+                    Some(("bypass_proxy", v)) => s.bypass_proxy = v.trim() != "0",
                     _ => {}
                 }
             }
@@ -524,7 +532,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\ncapture_mode={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\ncapture_mode={}\ndlss_fg_capture={}\nbypass_proxy={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -539,6 +547,8 @@ impl Settings {
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
             self.capture_mode.as_str(),
+            self.dlss_fg_capture as u8,
+            self.bypass_proxy as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -729,6 +739,8 @@ mod tests {
         assert!(Settings::default().stay_awake);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
+        assert!(!Settings::default().dlss_fg_capture);
+        assert!(Settings::default().bypass_proxy);
         // A phase 1 file, and switches that are gone.
         std::fs::write(&p, "name=客厅\nallow_control=1\naccept_new=0\nclipboard=0\n").unwrap();
         assert_eq!(Settings::load(&p), Settings { name: "客厅".into(), ..Settings::default() });
@@ -760,6 +772,8 @@ mod tests {
             ai_admin: false,
             cmd_as_ctrl: true,
             capture_mode: CaptureMode::Wgc,
+            dlss_fg_capture: true,
+            bypass_proxy: false,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

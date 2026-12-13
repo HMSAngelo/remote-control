@@ -31,6 +31,10 @@ impl NetCheck {
         self.shared.lock().unwrap().fix_done.take()
     }
 
+    pub(super) fn has_report(&self) -> bool {
+        self.shared.lock().unwrap().report.is_some()
+    }
+
     pub(super) fn start(&self, ctx: &egui::Context, input: crate::doctor::DoctorInput) {
         if super::backend::PREVIEW {
             return;
@@ -128,7 +132,23 @@ impl App {
                 self.toast(Tone::Ok, tr("已开启局域网发现，正在重新检测…", "Enabled LAN Discovery, re-testing…"));
                 self.start_net_check(ctx, snap, None, Some(true));
             }
-            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork => {
+            FixAction::EnableDlssFg => {
+                self.b.act("set\tdlss-fg\t1");
+                self.toast(Tone::Ok, tr("已开启 DLSS 3/4 帧生成捕获（Composed Flip）", "Enabled DLSS 3/4 Frame Gen capture (Composed Flip)"));
+                if self.net_check.has_report() {
+                    self.start_net_check(ctx, snap, None, None);
+                }
+            }
+            FixAction::EnableBypassProxy => {
+                self.b.act("set\tbypass-proxy\t1");
+                self.toast(Tone::Ok, tr("已开启绕过本地代理，正在重新检测…", "Enabled local proxy bypass, re-testing…"));
+                self.start_net_check(ctx, snap, None, None);
+            }
+            FixAction::EnableIpv6 { .. }
+            | FixAction::AllowFirewall
+            | FixAction::SetPrivateNetwork
+            | FixAction::DisableMpo
+            | FixAction::EnableMpo => {
                 let label = action.label().to_string();
                 self.net_check.start_fix(ctx, action, label);
             }
@@ -254,9 +274,13 @@ impl App {
                                 act,
                                 FixAction::EnablePublicRelays
                                     | FixAction::EnableLanDiscovery
+                                    | FixAction::EnableDlssFg
+                                    | FixAction::EnableBypassProxy
                                     | FixAction::EnableIpv6 { .. }
                                     | FixAction::AllowFirewall
                                     | FixAction::SetPrivateNetwork
+                                    | FixAction::DisableMpo
+                                    | FixAction::EnableMpo
                             );
                             let mut btn = Btn::new(act.label()).height(30.0);
                             if is_direct_fix {

@@ -4,6 +4,8 @@ mod agent_gui;
 mod audio;
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod composed_flip;
 mod cli;
 #[cfg_attr(target_os = "macos", path = "mac/consent.rs")]
 mod consent;

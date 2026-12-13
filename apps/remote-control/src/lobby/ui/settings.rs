@@ -13,6 +13,8 @@ impl App {
         let focus_name = std::mem::take(&mut self.focus_name);
         let mut open_trans_settings = false;
         let mut theme_toast: Option<String> = None;
+        let mut pending_self_action: Option<crate::doctor::FixAction> = None;
+        let (_, self_fixing, _, _) = self.net_check.snapshot();
         let theme_diy_open = &mut self.theme_diy_open;
         let theme_save_due = &mut self.theme_save_due;
         let show_trans_row = theme::has_backdrop() && !theme::transparency_enabled();
@@ -195,6 +197,65 @@ impl App {
                             b.set_capture_mode(prefs[i]);
                         }
                     });
+
+                let mpo_disabled = crate::composed_flip::is_mpo_disabled_cached();
+                let mut dlss_fg = snap.dlss_fg_capture;
+                let dlss_title = tr("DLSS 3/4 帧生成捕获", "DLSS 3/4 Frame Gen Capture");
+                let dlss_desc = if mpo_disabled {
+                    tr(
+                        "强制 DWM Composed Flip 捕获无边框游戏中的 DLSS 3/4（含 RTX 50 多帧生成）画面；DWM MPO 已禁用",
+                        "Forces DWM Composed Flip to capture NVIDIA DLSS 3/4 (incl. RTX 50 MFG) in borderless games; DWM MPO disabled",
+                    )
+                } else {
+                    tr(
+                        "强制 DWM Composed Flip 捕获无边框游戏中的 DLSS 3/4（含 RTX 50 多帧生成）画面；配合下方禁用 MPO 后重启效果最佳",
+                        "Forces DWM Composed Flip to capture NVIDIA DLSS 3/4 (incl. RTX 50 MFG) in borderless games; disable MPO below + reboot for full effect",
+                    )
+                };
+                Item::new(Lead::Icon(ic::DESKTOP), dlss_title)
+                    .desc(dlss_desc)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut dlss_fg, true, dlss_title).changed() {
+                            b.act(&format!("set\tdlss-fg\t{}", dlss_fg as u8));
+                        }
+                    });
+
+                let mpo_title = tr("DWM MPO 硬件叠加层", "DWM MPO Hardware Overlays");
+                let mpo_desc = if mpo_disabled {
+                    tr(
+                        "当前已禁用（OverlayTestMode = 5），无边框游戏将通过 DWM 合成输出帧生成画面；修改后需重启电脑生效",
+                        "Disabled (OverlayTestMode = 5) so borderless games route Frame Gen through DWM; reboot required after changes",
+                    )
+                } else {
+                    tr(
+                        "当前默认开启，NVIDIA DLSS 3/4 帧生成可能绕过 DWM 采集；一键禁用（需管理员权限，重启生效）",
+                        "Enabled by default — NVIDIA DLSS 3/4 FG may bypass DWM capture; disable in 1 click (admin, reboot required)",
+                    )
+                };
+                Item::new(Lead::Icon(ic::SHIELD), mpo_title)
+                    .desc(mpo_desc)
+                    .right_width(170.0)
+                    .show(ui, |ui| {
+                        let busy = self_fixing.is_some();
+                        if mpo_disabled {
+                            if Btn::new(tr("恢复默认 MPO", "Restore MPO"))
+                                .icon(ic::SHIELD)
+                                .enabled(!busy)
+                                .show(ui)
+                                .clicked()
+                            {
+                                pending_self_action = Some(crate::doctor::FixAction::EnableMpo);
+                            }
+                        } else if Btn::new(tr("一键禁用 MPO", "Disable MPO"))
+                            .icon(ic::SHIELD)
+                            .look(Look::Primary)
+                            .enabled(!busy)
+                            .show(ui)
+                            .clicked()
+                        {
+                            pending_self_action = Some(crate::doctor::FixAction::DisableMpo);
+                        }
+                    });
             }
             if let Some(mac) = crate::wol::local_primary_mac() {
                 let mac_desc = if is_en() {
@@ -218,6 +279,9 @@ impl App {
         }
         if open_trans_settings {
             self.open_transparency_settings();
+        }
+        if let Some(act) = pending_self_action {
+            self.handle_doctor_action(ui.ctx(), snap, act);
         }
         if self.scroll_to_settings == Some(SettingsTarget::SelfName) {
             self.scroll_to_settings = None;
@@ -253,6 +317,51 @@ impl App {
                 .show(ui, |ui| {
                     if switch(ui, &mut lan, true, lan_title).changed() {
                         b.act(&format!("set\tlan\t{}", lan as u8));
+                    }
+                });
+            let mut bypass = snap.bypass_proxy;
+            let bypass_title = tr("绕过本地代理", "Bypass Local Proxy");
+            let bypass_desc: String = if !bypass {
+                tr(
+                    "已关闭：中转与 P2P 流量遵循系统代理或 TUN 虚拟网卡路由",
+                    "Off: relay and P2P traffic follow system proxy or TUN routes",
+                )
+                .into()
+            } else if snap.bypass_pinned {
+                let nic = if snap.bypass_physical.is_empty() {
+                    tr("物理网卡", "physical NIC")
+                } else {
+                    snap.bypass_physical.as_str()
+                };
+                if is_en() {
+                    format!(
+                        "Active: bypassing {} via \"{nic}\" + direct DNS (evades Fake-IP)",
+                        if snap.bypass_detected.is_empty() { "local TUN" } else { snap.bypass_detected.as_str() }
+                    )
+                } else {
+                    format!(
+                        "已生效：正绕过 {}，直走物理网卡「{nic}」并跳过 Fake-IP DNS",
+                        if snap.bypass_detected.is_empty() { "本地 TUN" } else { snap.bypass_detected.as_str() }
+                    )
+                }
+            } else if !snap.bypass_detected.is_empty() {
+                if is_en() {
+                    format!("Active: ignoring {} (direct P2P & relay)", snap.bypass_detected)
+                } else {
+                    format!("已生效：已自动忽略 {}，直连不走代理", snap.bypass_detected)
+                }
+            } else {
+                tr(
+                    "自动忽略系统代理、环境变量代理，并在检测到 Clash/Mihomo/sing-box TUN 时绑定物理网卡且绕过 Fake-IP DNS",
+                    "Automatically ignores system/env proxies, pins sockets to physical NIC under Clash/Mihomo/sing-box TUN, and bypasses Fake-IP DNS",
+                )
+                .into()
+            };
+            Item::new(Lead::Icon(ic::SHIELD), bypass_title)
+                .desc(&bypass_desc)
+                .show(ui, |ui| {
+                    if switch(ui, &mut bypass, true, bypass_title).changed() {
+                        b.act(&format!("set\tbypass-proxy\t{}", bypass as u8));
                     }
                 });
             let check_desc: String = if let Some(what) = &check_fixing {

@@ -157,6 +157,8 @@ impl Node {
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
                     "ai-admin" => Ok(self.settings(|s| s.ai_admin = on)),
+                    "dlss-fg" => Ok(self.settings(|s| s.dlss_fg_capture = on)),
+                    "bypass-proxy" => Ok(self.settings(|s| s.bypass_proxy = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -285,7 +287,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -300,6 +302,15 @@ impl Node {
             s.theme_axes.as_str(),
             s.fleet_mode as u8,
             s.capture_mode.as_str(),
+            s.dlss_fg_capture as u8,
+            s.bypass_proxy as u8,
+        );
+        let bp = crate::proxy_bypass::snapshot();
+        out += &format!(
+            "bypass\t{}\t{}\t{}\n",
+            bp.pinned as u8,
+            bp.physical_adapter.as_deref().unwrap_or("").replace(['\t', '\r', '\n'], " "),
+            bp.detected_summary().unwrap_or_default().replace(['\t', '\r', '\n'], " "),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -669,6 +680,8 @@ impl Shared {
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
         out += &format!("host_only={}\n", s.host_only as u8);
         out += &format!("capture_mode={}\n", s.capture_mode.as_str());
+        out += &format!("dlss_fg_capture={}\n", s.dlss_fg_capture as u8);
+        out += &format!("bypass_proxy={}\n", s.bypass_proxy as u8);
         if let Some(mac) = crate::wol::local_primary_mac() {
             out += &format!("mac={mac}\n");
         }
@@ -699,13 +712,14 @@ impl Shared {
             relay_codes.push(urls);
         }
         let unlocked = hosting::unlock_check(self, Access::AdminWrite).await;
-        {
+        let bypass_pin_changed = {
             let mut st = self.st.lock().unwrap();
             ensure_admin_write(&st, from, unlocked)?;
             let mut clear_relays = false;
             let before = relays_of(&st.settings, &st.relay_active);
             #[cfg(win_mac_desktop)]
             let before_boot = st.settings.boot_online;
+            let before_bypass = st.settings.bypass_proxy;
             for line in payload.lines() {
                 let Some((k, v)) = line.split_once('=') else { continue };
                 let v = v.trim();
@@ -718,6 +732,8 @@ impl Shared {
                     "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
                     "host_only" => st.settings.host_only = v == "1" || v == "true",
                     "capture_mode" => st.settings.capture_mode = crate::store::CaptureMode::parse(v),
+                    "dlss_fg_capture" => st.settings.dlss_fg_capture = v == "1" || v == "true",
+                    "bypass_proxy" => st.settings.bypass_proxy = v != "0" && v != "false",
                     "relay_primary" => st.settings.primary = v == "1" || v == "true",
                     "clear_relays" if v == "1" || v == "true" => clear_relays = true,
                     "relay" => {
@@ -742,7 +758,15 @@ impl Shared {
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
             #[cfg(windows)]
-            crate::capture::set_capture_mode(st.settings.capture_mode);
+            {
+                crate::capture::set_capture_mode(st.settings.capture_mode);
+                crate::composed_flip::set_enabled(st.settings.dlss_fg_capture);
+            }
+            let pin_changed = if before_bypass != st.settings.bypass_proxy {
+                crate::proxy_bypass::set_enabled(st.settings.bypass_proxy)
+            } else {
+                false
+            };
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
@@ -751,6 +775,19 @@ impl Shared {
                 log!("remote admin set_auto_start: {e:#}");
             }
             self.settings_changed(&mut st, before);
+            pin_changed
+        };
+        if bypass_pin_changed {
+            let busy = {
+                let st = self.st.lock().unwrap();
+                st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
+            };
+            if !busy {
+                let detoured = net::effective_ipv6_detour().is_some();
+                if let Err(e) = super::lifecycle::renew(self, detoured).await {
+                    log!("remote admin proxy-bypass renew endpoint: {e:#}");
+                }
+            }
         }
         Ok(self.admin_config_text())
     }

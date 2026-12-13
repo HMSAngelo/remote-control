@@ -293,6 +293,14 @@ pub use iroh_relay::{RelayConfig, RelayMap};
 pub use n0_watcher::Watcher;
 pub use net_report::{NetReportConfig, TIMEOUT as NET_REPORT_TIMEOUT};
 
+/// Configures Windows physical interface indices `(ipv4_if_index, ipv6_if_index)`
+/// for wildcard UDP sockets (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) to bypass local
+/// TUN proxy adapters. Pass `(0, 0)` to use normal OS routing.
+#[cfg(not(wasm_browser))]
+pub fn set_bypass_interface(v4_if_index: u32, v6_if_index: u32) {
+    netwatch::set_bypass_interface(v4_if_index, v6_if_index);
+}
+
 #[cfg(feature = "unstable-net-report")]
 pub mod unstable_net_report {
     //! Exports of net report types reachable via [`crate::endpoint::Endpoint::net_report`].

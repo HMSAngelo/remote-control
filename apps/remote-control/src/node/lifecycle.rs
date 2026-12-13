@@ -221,7 +221,10 @@ impl Node {
             store.save()?;
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
-        let detoured = net::ipv6_detour().is_some();
+        let _ = crate::proxy_bypass::set_enabled(settings.bypass_proxy);
+        #[cfg(windows)]
+        crate::composed_flip::set_enabled(settings.dlss_fg_capture);
+        let detoured = net::effective_ipv6_detour().is_some();
         net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
         let ep = net::node_endpoint(secret.clone(), &relays_of(&settings, &BTreeMap::new())).await?;
         let me = ep.id();
@@ -584,13 +587,18 @@ fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
 /// session is hosted here: the cards go offline for a moment and come back.
 async fn v6_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
+    let mut pending_bypass_renew = false;
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if sh.is_stopped() || sh.leaving.load(SeqCst) {
             return;
         }
-        let now = net::ipv6_detour().is_some();
-        if now == sh.detoured.load(SeqCst) {
+        if tokio::task::spawn_blocking(crate::proxy_bypass::refresh).await.unwrap_or(false) {
+            pending_bypass_renew = true;
+            sh.changed();
+        }
+        let now = net::effective_ipv6_detour().is_some();
+        if !pending_bypass_renew && now == sh.detoured.load(SeqCst) {
             continue;
         }
         let busy = {
@@ -600,9 +608,18 @@ async fn v6_loop(sh: Arc<Shared>) {
         if busy {
             continue;
         }
-        log!("IPv6 {}: a new endpoint", if now { "now goes through a gateway in between: no longer used" } else { "of this computer's own now: used from now on" });
+        let was_bypass = pending_bypass_renew;
+        pending_bypass_renew = false;
+        if was_bypass {
+            log!("proxy-bypass: network/TUN state changed, renewing endpoint");
+        } else {
+            log!("IPv6 {}: a new endpoint", if now { "now goes through a gateway in between: no longer used" } else { "of this computer's own now: used from now on" });
+        }
         if let Err(e) = renew(&sh, now).await {
             log!("new endpoint: {e:#}; trying again");
+            if was_bypass {
+                pending_bypass_renew = true;
+            }
         }
     }
 }

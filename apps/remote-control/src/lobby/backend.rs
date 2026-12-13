@@ -46,6 +46,16 @@ pub struct Snap {
     pub fleet_mode: bool,
     /// Windows desktop capture backend preference (auto / wgc / dxgi).
     pub capture_mode: crate::store::CaptureMode,
+    /// Force DWM Composed Flip during Windows streaming to capture NVIDIA DLSS 3/4 (MFG) frames.
+    pub dlss_fg_capture: bool,
+    /// Bypass local system/env proxy, TUN adapters, and Fake-IP DNS.
+    pub bypass_proxy: bool,
+    /// True when kernel `IP_UNICAST_IF` physical-NIC pinning is actively bypassing a detected TUN.
+    pub bypass_pinned: bool,
+    /// Active physical adapter used for TUN bypass, if any.
+    pub bypass_physical: String,
+    /// Detected local proxy / TUN summary reported by the node.
+    pub bypass_detected: String,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
     pub hosting: Option<String>,
@@ -273,6 +283,14 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 if !cap_field.is_empty() {
                     s.capture_mode = crate::store::CaptureMode::parse(&cap_field);
                 }
+                s.dlss_fg_capture = on(15);
+                let bypass_field = g(16);
+                s.bypass_proxy = if bypass_field.is_empty() { true } else { bypass_field != "0" };
+            }
+            "bypass" => {
+                s.bypass_pinned = g(1) == "1";
+                s.bypass_physical = g(2);
+                s.bypass_detected = g(3);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
@@ -1822,12 +1840,23 @@ mod tests {
     fn parse_snap_reads_capture_mode_and_wol_mac() {
         let id = SecretKey::from_bytes(&[42u8; 32]).public();
         let text = format!(
-            "settings\tPC\tPC\t1\t1\t1\t1\t1\tzh\t0\tauto\t0\t\t0\tdxgi\n\
-             dev\t{id}\t1\t1\t-\toffline\t0.0\t0\t0\tGamingPC\t-\t0\t1\t1.4.0\t2\tAA:BB:CC:DD:EE:FF\n"
+            "settings\tPC\tPC\t1\t1\t1\t1\t1\tzh\t0\tauto\t0\t\t0\tdxgi\t1\t0\n\
+             bypass\t1\tWLAN\tTUN (Meta)\n\
+             dev\t{id}\t1\t1\t-\toffline\t0.0\t0\t0\tGamingPC\t-\t0\t1\t1.5.0\t2\tAA:BB:CC:DD:EE:FF\n"
         );
         let snap = parse(&text);
         assert_eq!(snap.capture_mode, crate::store::CaptureMode::Dxgi);
+        assert!(snap.dlss_fg_capture);
+        assert!(!snap.bypass_proxy);
+        assert!(snap.bypass_pinned);
+        assert_eq!(snap.bypass_physical, "WLAN");
+        assert_eq!(snap.bypass_detected, "TUN (Meta)");
         assert_eq!(snap.devs.len(), 1);
         assert_eq!(snap.devs[0].mac, "AA:BB:CC:DD:EE:FF");
+
+        // Older helper without fields 15/16 keeps defaults (dlss_fg_capture=false, bypass_proxy=true).
+        let legacy = parse("settings\tPC\tPC\t1\t1\t1\t1\t1\tzh\t0\tauto\t0\t\t0\twgc\n");
+        assert!(!legacy.dlss_fg_capture);
+        assert!(legacy.bypass_proxy);
     }
 }

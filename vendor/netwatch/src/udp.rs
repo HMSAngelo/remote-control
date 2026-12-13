@@ -4,7 +4,10 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, TryLockError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -28,6 +31,63 @@ pub struct UdpSocket {
 /// UDP socket read/write buffer size (7MB). The value of 7MB is chosen as it
 /// is the max supported by a default configuration of macOS. Some platforms will silently clamp the value.
 const SOCKET_BUFFER_SIZE: usize = 7 << 20;
+
+static BYPASS_IF_V4: AtomicU32 = AtomicU32::new(0);
+static BYPASS_IF_V6: AtomicU32 = AtomicU32::new(0);
+
+/// Sets Windows physical interface indices `(ipv4_if_index, ipv6_if_index)` to pin
+/// wildcard UDP sockets via `IP_UNICAST_IF` / `IPV6_UNICAST_IF`, bypassing local
+/// TUN/VPN proxy adapters (e.g. Clash/Mihomo/sing-box Wintun). Pass `(0, 0)` to disable.
+pub fn set_bypass_interface(v4_if_index: u32, v6_if_index: u32) {
+    BYPASS_IF_V4.store(v4_if_index, Ordering::SeqCst);
+    BYPASS_IF_V6.store(v6_if_index, Ordering::SeqCst);
+}
+
+/// Returns the configured Windows physical bypass interface indices `(ipv4, ipv6)`.
+pub fn bypass_interface() -> (u32, u32) {
+    (
+        BYPASS_IF_V4.load(Ordering::SeqCst),
+        BYPASS_IF_V6.load(Ordering::SeqCst),
+    )
+}
+
+#[cfg(windows)]
+fn apply_windows_unicast_if(socket: &socket2::Socket, network: IpFamily) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET, setsockopt,
+    };
+
+    let raw = SOCKET(socket.as_raw_socket() as usize);
+    match network {
+        IpFamily::V4 => {
+            let idx = BYPASS_IF_V4.load(Ordering::SeqCst);
+            if idx != 0 {
+                // Microsoft Winsock ABI: IP_UNICAST_IF expects network byte order (htonl).
+                let opt = idx.to_be_bytes();
+                let rc = unsafe { setsockopt(raw, IPPROTO_IP.0, IP_UNICAST_IF, Some(&opt)) };
+                if rc != 0 {
+                    debug!("IP_UNICAST_IF(idx={idx}) failed: {}", io::Error::last_os_error());
+                } else {
+                    debug!("UDP IPv4 socket pinned to physical interface index {idx} (TUN bypass)");
+                }
+            }
+        }
+        IpFamily::V6 => {
+            let idx = BYPASS_IF_V6.load(Ordering::SeqCst);
+            if idx != 0 {
+                // Microsoft Winsock ABI: IPV6_UNICAST_IF expects host byte order.
+                let opt = idx.to_ne_bytes();
+                let rc = unsafe { setsockopt(raw, IPPROTO_IPV6.0, IPV6_UNICAST_IF, Some(&opt)) };
+                if rc != 0 {
+                    debug!("IPV6_UNICAST_IF(idx={idx}) failed: {}", io::Error::last_os_error());
+                } else {
+                    debug!("UDP IPv6 socket pinned to physical interface index {idx} (TUN bypass)");
+                }
+            }
+        }
+    }
+}
 impl UdpSocket {
     /// Bind only Ipv4 on any interface.
     pub fn bind_v4(port: u16) -> io::Result<Self> {
@@ -784,6 +844,11 @@ impl SocketState {
         if network == IpFamily::V6 {
             // Avoid dualstack
             socket.set_only_v6(true)?;
+        }
+
+        #[cfg(windows)]
+        if addr.ip().is_unspecified() {
+            apply_windows_unicast_if(&socket, network);
         }
 
         // Binding must happen before calling noq, otherwise `local_addr`

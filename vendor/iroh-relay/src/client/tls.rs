@@ -6,7 +6,16 @@
 
 // Based on tailscale/derp/derphttp/derphttp_client.go
 
-use std::{collections::VecDeque, future::Future, net::IpAddr, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use data_encoding::BASE64;
@@ -28,6 +37,315 @@ use super::{
     *,
 };
 use crate::defaults::timeouts::*;
+
+#[derive(Debug, Clone, Default)]
+struct BypassConfig {
+    v4_if_index: u32,
+    v6_if_index: u32,
+    dns_servers: Vec<Ipv4Addr>,
+}
+
+static BYPASS_PROXY: AtomicBool = AtomicBool::new(false);
+static BYPASS_CFG: OnceLock<RwLock<BypassConfig>> = OnceLock::new();
+
+fn bypass_cfg_lock() -> &'static RwLock<BypassConfig> {
+    BYPASS_CFG.get_or_init(|| RwLock::new(BypassConfig::default()))
+}
+
+/// Configures local-proxy / TUN bypass for relay TCP dials and Fake-IP DNS avoidance.
+///
+/// When `bypass_proxy` is `true`, configured HTTP proxy URLs are ignored. On Windows,
+/// when `v4_if_index` or `v6_if_index` is non-zero (local TUN adapter detected),
+/// non-loopback relay TCP sockets are pinned to the physical NIC via `IP_UNICAST_IF` /
+/// `IPV6_UNICAST_IF` and DNS bypasses Fake-IP (`198.18.0.0/15`) via direct physical-NIC UDP DNS.
+pub fn set_bypass_proxy(
+    bypass_proxy: bool,
+    v4_if_index: u32,
+    v6_if_index: u32,
+    dns_servers: Vec<Ipv4Addr>,
+) {
+    BYPASS_PROXY.store(bypass_proxy, Ordering::SeqCst);
+    let mut g = bypass_cfg_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    g.v4_if_index = if bypass_proxy { v4_if_index } else { 0 };
+    g.v6_if_index = if bypass_proxy { v6_if_index } else { 0 };
+    g.dns_servers = if bypass_proxy { dns_servers } else { Vec::new() };
+}
+
+/// Returns whether local-proxy bypass is enabled for relay connections.
+pub fn bypass_proxy_enabled() -> bool {
+    BYPASS_PROXY.load(Ordering::SeqCst)
+}
+
+fn current_bypass_cfg() -> BypassConfig {
+    bypass_cfg_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_private_or_overlay(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || matches!(v4.octets(), [100, 64..=127, _, _])
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(windows)]
+fn apply_windows_tcp_if(raw_socket: usize, is_v6: bool, v4_idx: u32, v6_idx: u32) -> bool {
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    if !is_v6 && v4_idx != 0 {
+        let opt = v4_idx.to_be_bytes();
+        let rc = unsafe { setsockopt(raw_socket, IPPROTO_IP, IP_UNICAST_IF, opt.as_ptr(), 4) };
+        return rc == 0;
+    }
+    if is_v6 && v6_idx != 0 {
+        let opt = v6_idx.to_ne_bytes();
+        let rc = unsafe { setsockopt(raw_socket, IPPROTO_IPV6, IPV6_UNICAST_IF, opt.as_ptr(), 4) };
+        return rc == 0;
+    }
+    false
+}
+
+/// Encodes a minimal RFC 1035 standard DNS query packet (`qtype`: 1 = A, 28 = AAAA).
+fn build_dns_query(host: &str, qtype: u16, txid: u16) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(trimmed.len() + 18);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query (RD=1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while off < pkt.len() {
+        let len = pkt[off];
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if off + 1 >= pkt.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        off = off.checked_add(1 + usize::from(len))?;
+        steps += 1;
+        if steps > 128 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Parses A / AAAA records from an RFC 1035 DNS response packet, rejecting Fake-IPs.
+fn parse_dns_response(pkt: &[u8], expected_txid: u16) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if pkt.len() < 12 {
+        return out;
+    }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
+    if txid != expected_txid {
+        return out;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    // QR=1 and RCODE=0 (NOERROR)
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(pkt, off) else {
+            return out;
+        };
+        off = match next.checked_add(4) {
+            Some(v) if v <= pkt.len() => v,
+            _ => return out,
+        };
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(pkt, off) else {
+            break;
+        };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
+        let rdata_start = next + 10;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            break;
+        };
+        if rdata_end > pkt.len() {
+            break;
+        }
+        if rclass == 1 {
+            if rtype == 1 && rdlen == 4 {
+                let ip = IpAddr::V4(Ipv4Addr::new(
+                    pkt[rdata_start],
+                    pkt[rdata_start + 1],
+                    pkt[rdata_start + 2],
+                    pkt[rdata_start + 3],
+                ));
+                if !is_fake_ip(ip) && !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            } else if rtype == 28 && rdlen == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&pkt[rdata_start..rdata_end]);
+                let ip = IpAddr::V6(Ipv6Addr::from(arr));
+                if !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        off = rdata_end;
+    }
+    out
+}
+
+/// Resolves `host` via direct UDP DNS pinned to the physical IPv4 NIC, bypassing TUN Fake-IP.
+#[cfg(windows)]
+async fn direct_dns_resolve_windows(host: &str, v4_if_index: u32, servers: &[Ipv4Addr]) -> Vec<IpAddr> {
+    use std::os::windows::io::AsRawSocket;
+
+    let mut targets: Vec<Ipv4Addr> = servers
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !is_fake_ip(IpAddr::V4(*ip)))
+        .collect();
+    for fallback in [
+        Ipv4Addr::new(223, 5, 5, 5),
+        Ipv4Addr::new(119, 29, 29, 29),
+        Ipv4Addr::new(1, 1, 1, 1),
+    ] {
+        if !targets.contains(&fallback) {
+            targets.push(fallback);
+        }
+    }
+    let Ok(sock2) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return Vec::new();
+    };
+    let _ = apply_windows_tcp_if(sock2.as_raw_socket() as usize, false, v4_if_index, 0);
+    if sock2
+        .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())
+        .is_err()
+        || sock2.set_nonblocking(true).is_err()
+    {
+        return Vec::new();
+    }
+    let std_udp: std::net::UdpSocket = sock2.into();
+    let Ok(udp) = tokio::net::UdpSocket::from_std(std_udp) else {
+        return Vec::new();
+    };
+
+    let Some(q_a) = build_dns_query(host, 1, 0x5243) else {
+        return Vec::new();
+    };
+    let Some(q_aaaa) = build_dns_query(host, 28, 0x5244) else {
+        return Vec::new();
+    };
+
+    let mut results = Vec::new();
+    for dns_ip in targets.into_iter().take(4) {
+        let dst = SocketAddr::from((dns_ip, 53));
+        let _ = udp.send_to(&q_a, dst).await;
+        let _ = udp.send_to(&q_aaaa, dst).await;
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+        let mut got_a = false;
+        let mut got_aaaa = false;
+        while !(got_a && got_aaaa) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match time::timeout(rem, udp.recv_from(&mut buf)).await {
+                Ok(Ok((n, _))) => {
+                    let slice = &buf[..n];
+                    if n >= 2 {
+                        let id = u16::from_be_bytes([slice[0], slice[1]]);
+                        if id == 0x5243 {
+                            got_a = true;
+                            for ip in parse_dns_response(slice, 0x5243) {
+                                if !results.contains(&ip) {
+                                    results.push(ip);
+                                }
+                            }
+                        } else if id == 0x5244 {
+                            got_aaaa = true;
+                            for ip in parse_dns_response(slice, 0x5244) {
+                                if !results.contains(&ip) {
+                                    results.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !results.is_empty() {
+            break;
+        }
+    }
+    results
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct MaybeTlsStreamBuilder {
@@ -63,7 +381,10 @@ impl MaybeTlsStreamBuilder {
         self
     }
 
-    pub(super) async fn connect(self) -> Result<MaybeTlsStream<ProxyStream>, ConnectError> {
+    pub(super) async fn connect(mut self) -> Result<MaybeTlsStream<ProxyStream>, ConnectError> {
+        if bypass_proxy_enabled() {
+            self.proxy_url = None;
+        }
         let mut config = self.tls_config.clone();
         config.resumption = Resumption::default();
         let tls_connector: tokio_rustls::TlsConnector = Arc::new(config).into();
@@ -260,6 +581,41 @@ async fn dial_happy_eyeballs(
 }
 
 async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, DialError> {
+    #[cfg(windows)]
+    {
+        let cfg = current_bypass_cfg();
+        let pin_idx = match addr {
+            SocketAddr::V4(_) => cfg.v4_if_index,
+            SocketAddr::V6(_) => cfg.v6_if_index,
+        };
+        if pin_idx != 0 && !addr.ip().is_loopback() {
+            use std::os::windows::io::AsRawSocket;
+            let pinned_fut = async {
+                let sock = match addr {
+                    SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+                    SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+                };
+                let _ = apply_windows_tcp_if(
+                    sock.as_raw_socket() as usize,
+                    addr.is_ipv6(),
+                    cfg.v4_if_index,
+                    cfg.v6_if_index,
+                );
+                sock.connect(addr).await
+            };
+            match time::timeout(DIAL_ENDPOINT_TIMEOUT, pinned_fut).await {
+                Ok(Ok(stream)) => {
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Ok(Err(e)) if !is_private_or_overlay(addr.ip()) => return Err(e.into()),
+                Err(e) if !is_private_or_overlay(addr.ip()) => return Err(e.into()),
+                Ok(Err(_)) | Err(_) => {
+                    // Private/overlay relay (e.g. Tailscale/EasyTier): fall back to OS routing.
+                }
+            }
+        }
+    }
     let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
     Ok(stream)
@@ -303,6 +659,25 @@ where
     let mut resolve_stream_finished = false;
     // Addresses resolved but not yet tried, in arrival order.
     let mut queue: VecDeque<IpAddr> = VecDeque::new();
+    #[cfg(windows)]
+    {
+        let cfg = current_bypass_cfg();
+        if cfg.v4_if_index != 0
+            && let Some(host) = url.host_str()
+            && host.parse::<IpAddr>().is_err()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            let direct_ips = direct_dns_resolve_windows(host, cfg.v4_if_index, &cfg.dns_servers).await;
+            for ip in direct_ips {
+                if !queue.contains(&ip) {
+                    queue.push_back(ip);
+                }
+            }
+            if !queue.is_empty() {
+                resolve_stream_finished = true;
+            }
+        }
+    }
     // Family to dial next, toggled to interleave.
     let mut next_prefer_v6 = prefer_ipv6;
     // In-progress connection attempts.
@@ -364,7 +739,12 @@ where
             addr = resolve_stream.next(), if !resolve_stream_finished => {
                 match addr {
                     Some(Ok(ip)) => {
-                        queue.push_back(ip);
+                        if bypass_proxy_enabled() && is_fake_ip(ip) {
+                            continue;
+                        }
+                        if !queue.contains(&ip) {
+                            queue.push_back(ip);
+                        }
                         if !started {
                             // If no connection attempt has been started, and a non-preferred
                             // address is resolved, delay the connect by `RESOLUTION_DELAY`.
@@ -582,5 +962,28 @@ mod tests {
             proxy_authorization_for("user:p%40ss").await,
             "Basic dXNlcjpwQHNz"
         );
+    }
+
+    #[test]
+    fn direct_dns_codec_round_trip_and_fake_ip_filter() {
+        let q = build_dns_query("aps1-1.relay.n0.iroh.link.", 1, 0x1234).expect("valid query");
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42))));
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 1))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+
+        // Synthetic DNS response with compressed name pointer (0xC00C):
+        // answer 1 = Fake-IP 198.18.0.5 (must be dropped), answer 2 = 203.0.113.7 (kept).
+        let mut resp = q.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[6] = 0x00;
+        resp[7] = 0x02; // ANCOUNT=2
+        // RR1: Fake-IP
+        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, 0, 5]);
+        // RR2: Real IP
+        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        let ips = parse_dns_response(&resp, 0x1234);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
     }
 }

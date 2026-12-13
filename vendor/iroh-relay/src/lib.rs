@@ -52,6 +52,9 @@ pub use crate::{
     relay_map::{RelayConfig, RelayMap, RelayQuicConfig},
 };
 
+#[cfg(not(wasm_browser))]
+pub use crate::client::tls::{bypass_proxy_enabled, set_bypass_proxy};
+
 /// Trait for extracting keying material from a TLS connection.
 ///
 /// This allows anything that ends up potentially wrapping a TLS stream to use the
