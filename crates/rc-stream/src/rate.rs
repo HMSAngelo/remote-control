@@ -92,6 +92,9 @@ const PROBE_GAIN: f64 = 1.25;
 /// got through. Starting at the highest rate instead would put 150 ms of up
 /// to 60 Mbps into a phone hotspot carrying 5: a second of queue.
 const FIRST_PROBE: f64 = 4e6;
+/// On a low-RTT direct LAN path (<12 ms), start probing higher so Fullscreen
+/// and Wireless Secondary Display lock onto native high-refresh quality fast.
+const LAN_FIRST_PROBE: f64 = 24e6;
 const STARTUP_GAIN: f64 = 2.0;
 /// A probe that delivered this share of what was sent got everything through.
 const PROBE_FULL: f64 = 0.9;
@@ -105,6 +108,7 @@ const MAX_RANDOM_LOSS: f64 = 0.35;
 /// about `PROBE_ABORT_MS` there.
 const PROBE_EVERY: Duration = Duration::from_secs(5);
 const PROBE_AGAIN: Duration = Duration::from_millis(500);
+const LAN_PROBE_AGAIN: Duration = Duration::from_millis(250);
 /// A probe not answered within this time (or three round trips) is given up,
 /// and the next one waits `PROBE_EVERY`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -158,6 +162,11 @@ pub struct RateController {
     delivery: f64,
     /// What the link carries, bits/s, from the last probe or backed-up frames.
     link: Option<f64>,
+    /// True when `link` was only recorded because a full probe hit `max_bps / HEADROOM`,
+    /// not because the network itself saturated (e.g. during 1.5 Mbps Hub preview).
+    link_capped: bool,
+    /// True when the active transport path is a low-RTT direct LAN link.
+    lan_fast: bool,
     /// Before `link` is known: the most a probe got through.
     shown: f64,
     /// The probe sent and not answered yet: its number, rate and start.
@@ -213,6 +222,8 @@ impl RateController {
             queue_ms: 0.0,
             delivery: 0.0,
             link: None,
+            link_capped: false,
+            lan_fast: false,
             shown: 0.0,
             probing: None,
             probe_id: 0,
@@ -273,6 +284,7 @@ impl RateController {
     pub fn new_path(&mut self) {
         self.minima.clear();
         self.link = None;
+        self.link_capped = false;
         self.shown = 0.0;
         self.probing = None;
         self.next_probe = None;
@@ -284,12 +296,23 @@ impl RateController {
         self.run = 0.0;
     }
 
+    /// Hints whether the current path is a low-RTT direct LAN link.
+    pub fn set_lan_hint(&mut self, lan: bool) {
+        self.lan_fast = lan;
+    }
+
     /// A new highest rate (the viewer chose another picture). A higher one is
     /// tried at once, as at the start of a session (a slow link cuts it within
     /// a second), but only up to `HEADROOM` times what the link carries; a
     /// lower one caps the rate.
     pub fn set_max(&mut self, max_bps: f64) {
         let max = max_bps.max(self.cfg.min_bps);
+        if max > self.cfg.max_bps && self.link_capped {
+            self.shown = self.link.unwrap_or(0.0).max(self.shown);
+            self.link = None;
+            self.link_capped = false;
+            self.next_probe = None;
+        }
         self.rate = if max > self.cfg.max_bps {
             self.link.map_or(max, |l| max.min(HEADROOM * l).max(self.rate))
         } else {
@@ -311,6 +334,7 @@ impl RateController {
             self.next_probe = Some(now);
         }
         self.link = Some(to);
+        self.link_capped = false;
     }
 
     /// The highest rate the link allows now.
@@ -340,9 +364,10 @@ impl RateController {
         if !(self.warm && self.calm && wanted && self.next_probe.is_none_or(|t| now >= t)) {
             return None;
         }
+        let first_probe = if self.lan_fast { LAN_FIRST_PROBE } else { FIRST_PROBE };
         let bps = match self.link {
             Some(l) => (PROBE_GAIN * l).max(retry.map_or(0.0, |r| r.0)),
-            None => (STARTUP_GAIN * self.shown).max(FIRST_PROBE),
+            None => (STARTUP_GAIN * self.shown).max(first_probe),
         }
         .min(ceiling);
         self.probe_id = self.probe_id.wrapping_add(1);
@@ -387,10 +412,22 @@ impl RateController {
             // hotspot delivers twice its average in some 100 ms): a lower
             // reading moves the link halfway and is checked again soon.
             // Frames that back up measure a real drop anyway.
-            Some(l) if !full && !own_limited && got < l => self.link = Some(0.5 * (l + got)),
-            _ if !full && !own_limited => self.link = Some(got),
-            Some(l) => self.link = Some(l.max(got)),
-            None if full && capped => self.link = Some(got),
+            Some(l) if !full && !own_limited && got < l => {
+                self.link = Some(0.5 * (l + got));
+                self.link_capped = false;
+            }
+            _ if !full && !own_limited => {
+                self.link = Some(got);
+                self.link_capped = false;
+            }
+            Some(l) => {
+                self.link = Some(l.max(got));
+                self.link_capped = self.link_capped && full && capped;
+            }
+            None if full && capped => {
+                self.link = Some(got);
+                self.link_capped = true;
+            }
             None => self.shown = self.shown.max(got),
         }
         // Again soon while probes get everything through or read the link
@@ -403,7 +440,8 @@ impl RateController {
             Some(l) => (full || got > 1.05 * l) && !capped || got < 0.8 * l && !own_limited,
             None => full && !capped,
         };
-        self.next_probe = Some(now + if again { PROBE_AGAIN } else { PROBE_EVERY });
+        let again_wait = if self.lan_fast { LAN_PROBE_AGAIN } else { PROBE_AGAIN };
+        self.next_probe = Some(now + if again { again_wait } else { PROBE_EVERY });
         // A retry that got more through than frames read: the drop was a
         // hiccup, and the rate cut for it goes back at once.
         if retried && before.is_some_and(|l| got > l) {
@@ -1463,5 +1501,29 @@ mod tests {
         c.on_probe(t, 1, 16.6 * MBPS, 12.5 * MBPS, false);
         assert!(c.link().is_none(), "{:?}", c.link());
         assert!(c.bitrate() >= rate, "{} < {rate}", c.bitrate());
+    }
+
+    #[test]
+    fn raising_max_after_capped_hub_preview_unblocks_lan_bitrate_immediately() {
+        let mut t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 1.5 * MBPS), t);
+        c.set_lan_hint(true);
+        // Simulate a Hub preview session capped at 1.5 Mbps where probe fills the cap.
+        for _ in 0..8 {
+            t += Duration::from_millis(100);
+            let bytes = (c.bitrate() / 8.0 / 15.0) as u64;
+            c.on_frame_offered(bytes);
+            c.on_frame_acked(3.0, bytes);
+            c.update(t);
+        }
+        let p = c.probe(t).expect("capped preview probe");
+        c.on_probe(t, p.id, p.bps, p.bps, false);
+        assert!(c.link().is_some());
+        // Entering Fullscreen raises max_bps to 60 Mbps: must jump immediately
+        // instead of climbing 1.25x from 1.76 Mbps over 20 seconds.
+        c.set_max(60.0 * MBPS);
+        assert!(c.bitrate() >= 59.0 * MBPS, "got {:.2} Mbps", c.bitrate() / MBPS);
+        let next = c.probe(t).expect("immediate LAN probe after uncap");
+        assert!(next.bps >= LAN_FIRST_PROBE, "got {:.2} Mbps", next.bps / MBPS);
     }
 }

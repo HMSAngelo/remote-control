@@ -25,11 +25,13 @@ import androidx.lifecycle.viewModelScope
 import com.rc.android.audio.AudioPlayer
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
+import com.rc.android.input.TouchpadRotation
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.ExtendedDisplayEdge
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
@@ -126,6 +128,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var appInForeground = true
     // UI monitor selection is optimistic; do not touch it until the host confirms the target.
     @Volatile private var confirmedTouchMonitor = -1
+    // Wireless Secondary Display handshake trackers (cleared on session reset).
+    @Volatile private var extendedBaselineVirtualIds: Set<String> = emptySet()
+    @Volatile private var extendedCreateDispatched: Boolean = false
+    @Volatile private var pendingExtendedMuteAudio: Boolean = false
 
     @Volatile
     private var initialized = false
@@ -178,6 +184,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
+        val touchpadRotation = TouchpadRotation.fromPref(sp.getString("touchpad_rotation", null))
+        val naturalScroll = sp.getBoolean("natural_scroll", false)
+        val extendedDisplayEdge = ExtendedDisplayEdge.fromPref(sp.getString("extended_display_edge", null))
         _ui.update {
             it.copy(
                 quality = QualityPrefs(scaleMode = savedScaleMode, showStatsHud = savedShowStatsHud),
@@ -188,6 +197,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                 touchMode = touchMode,
                 nativeMultiTouch = sp.getBoolean("native_multi_touch", false),
                 fullscreenOrientation = fullscreenOrientation,
+                touchpadRotation = touchpadRotation,
+                naturalScroll = naturalScroll,
+                extendedDisplayEdge = extendedDisplayEdge,
             )
         }
         val deviceName = customName.ifEmpty { modelName }
@@ -540,6 +552,157 @@ class RcViewModel : ViewModel(), NativeCallback {
             ?.edit()?.putString("fullscreen_orientation", pref.prefValue)?.apply()
     }
 
+    fun setTouchpadRotation(rot: TouchpadRotation) {
+        _ui.update { it.copy(touchpadRotation = rot) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("touchpad_rotation", rot.prefValue)?.apply()
+    }
+
+    fun setNaturalScroll(enabled: Boolean) {
+        _ui.update { it.copy(naturalScroll = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("natural_scroll", enabled)?.apply()
+    }
+
+    fun setExtendedDisplayEdge(edge: ExtendedDisplayEdge) {
+        _ui.update { it.copy(extendedDisplayEdge = edge) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("extended_display_edge", edge.prefValue)?.apply()
+        val st = _ui.value
+        val targetId = st.extendedVirtualId
+            ?: st.monitors.getOrNull(st.currentMonitorIndex)?.takeIf { it.isVirtual }?.id
+        if (!targetId.isNullOrEmpty() && st.sessionPhase == SessionPhase.Connected && !st.hostMac) {
+            val generation = sessionGen.get()
+            sessionCtrlExecutor.execute {
+                if (sessionGen.get() == generation) {
+                    RcNative.nativeSetDisplayEdge(targetId, edge.wireValue)
+                }
+            }
+        }
+    }
+
+    /**
+     * One-tap LAN Ultra-Low-Latency Wireless Secondary Display ("无线副屏"):
+     * Connects straight into Fullscreen at the tablet's native resolution & refresh rate
+     * (bypassing Hub's 1.5 Mbps preview cap), creates a temporary SudoVDA virtual display
+     * matching this device's exact screen dimensions, positions it on the chosen edge, and
+     * keeps PC speakers active without duplicating audio onto the tablet.
+     */
+    fun connectAsExtendedDisplay(
+        device: DeviceItem,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        screenHz: Int = 60,
+    ) {
+        val gen = sessionGen.incrementAndGet()
+        decoder.resetSession(gen)
+        audioPlayer.stopAndRelease()
+        extendedBaselineVirtualIds = emptySet()
+        extendedCreateDispatched = false
+        pendingExtendedMuteAudio = true
+        val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        val targetFps = when {
+            phoneSpec.hz >= 200 -> 240
+            phoneSpec.hz >= 140 -> 144
+            phoneSpec.hz >= 110 -> 120
+            phoneSpec.hz >= 85 -> 90
+            else -> 60
+        }
+        val showStatsHud = _ui.value.quality.showStatsHud
+        val devQuality = QualityPrefs(
+            resPreset = 1, // Native 1:1 pixels, no downscaling
+            fpsPreset = targetFps,
+            mbpsPreset = 0, // Auto full LAN bitrate
+            yuv444 = false,
+            relayOnly = false,
+            scaleMode = VideoScaleMode.Fit,
+            showStatsHud = showStatsHud,
+        )
+        decoder.setActiveLayer(AppLayer.Fullscreen.ordinal)
+        _ui.update {
+            it.withoutSession().copy(
+                layer = AppLayer.Fullscreen,
+                activeDevice = device,
+                sessionPhase = SessionPhase.Connecting,
+                sessionMessage = "正在开启 ${device.name} 无线副屏…",
+                phoneSpec = phoneSpec,
+                quality = devQuality,
+                touchMode = TouchMode.Direct,
+                extendedDisplayMode = true,
+                extendedDisplayPending = true,
+                extendedVirtualId = null,
+                hostMac = appContext?.let { loadHostMacHint(it, device.id) } ?: false,
+            )
+        }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() != gen) return@execute
+            val err = RcNative.nativeConnect(
+                device.id,
+                0,
+                0,
+                targetFps,
+                false,
+                screenWidthPx,
+                screenHeightPx,
+                screenHz,
+                gen,
+            )
+            if (err.isEmpty()) {
+                sendHostQualityNow()
+            } else {
+                _ui.update { st ->
+                    if (sessionGen.get() != gen) {
+                        st
+                    } else {
+                        st.copy(
+                            layer = AppLayer.Hub,
+                            sessionPhase = SessionPhase.Error,
+                            sessionMessage = err,
+                            extendedDisplayMode = false,
+                            extendedDisplayPending = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleExtendedDisplayMode(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
+        val st = _ui.value
+        if (st.hostMac || st.sessionPhase != SessionPhase.Connected) return
+        if (st.extendedDisplayMode || st.extendedDisplayPending) {
+            val extId = st.extendedVirtualId
+            extendedCreateDispatched = false
+            pendingExtendedMuteAudio = false
+            _ui.update {
+                it.copy(
+                    extendedDisplayMode = false,
+                    extendedDisplayPending = false,
+                    extendedVirtualId = null,
+                )
+            }
+            if (!extId.isNullOrEmpty()) {
+                closeVirtualDisplay(extId)
+            }
+            return
+        }
+        val spec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        extendedBaselineVirtualIds = st.monitors.filter { it.isVirtual }.map { it.id }.toSet()
+        extendedCreateDispatched = true
+        _ui.update {
+            it.copy(
+                phoneSpec = spec,
+                extendedDisplayMode = true,
+                extendedDisplayPending = true,
+                extendedVirtualId = null,
+                touchMode = TouchMode.Direct,
+            )
+        }
+        createFollowVirtualDisplay(screenWidthPx, screenHeightPx, screenHz)
+    }
+
     fun connectToDevice(
         device: DeviceItem,
         screenWidthPx: Int,
@@ -655,6 +818,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun disconnectAndReturnToDevices() {
+        val extId = _ui.value.extendedVirtualId
+        extendedBaselineVirtualIds = emptySet()
+        extendedCreateDispatched = false
+        pendingExtendedMuteAudio = false
         val gen = sessionGen.incrementAndGet()
         gamepadController?.disconnectAll()
         decoder.setActiveLayer(AppLayer.Devices.ordinal)
@@ -665,7 +832,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.withoutSession() }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
-        sessionCtrlExecutor.execute { RcNative.nativeDisconnect() }
+        sessionCtrlExecutor.execute {
+            if (!extId.isNullOrEmpty()) {
+                RcNative.nativeCloseVirtualDisplay(extId)
+            }
+            RcNative.nativeDisconnect()
+        }
     }
 
     fun refreshPhoneDisplaySpec(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
@@ -1451,6 +1623,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (phase == SessionPhase.Connected) {
             syncHostQuality()
             syncWatchWindows()
+            if (pendingExtendedMuteAudio) {
+                pendingExtendedMuteAudio = false
+                val curAudio = _ui.value.audio
+                if (curAudio.enabled && curAudio.volume > 0) {
+                    toggleAudioEnabled()
+                }
+            }
         } else {
             audioPlayer.stopAndRelease()
         }
@@ -1516,10 +1695,54 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         _ui.update {
             if (sessionGen.get() != sessionToken) return@update it
+            val extStillAlive = it.extendedVirtualId?.let { eid -> list.any { m -> m.id == eid } } ?: false
             it.copy(
                 monitors = list,
                 currentMonitorIndex = clamped,
+                extendedVirtualId = if (extStillAlive) it.extendedVirtualId else null,
+                extendedDisplayMode = if (it.extendedDisplayMode && !it.extendedDisplayPending && !extStillAlive) false else it.extendedDisplayMode,
             )
+        }
+        val stNow = _ui.value
+        if (stNow.extendedDisplayPending && stNow.sessionPhase == SessionPhase.Connected && !stNow.hostMac) {
+            if (!extendedCreateDispatched) {
+                extendedBaselineVirtualIds = list.filter { it.isVirtual }.map { it.id }.toSet()
+                extendedCreateDispatched = true
+                val devId = stNow.activeDevice?.id
+                val spec = stNow.phoneSpec
+                if (!devId.isNullOrEmpty()) {
+                    ioExecutor.execute {
+                        if (sessionGen.get() == sessionToken) {
+                            RcNative.nativeCreateVirtualDisplay(
+                                devId,
+                                true,
+                                spec.width,
+                                spec.height,
+                                spec.hz,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                }
+            } else {
+                val created = list.firstOrNull { it.isVirtual && it.id.isNotEmpty() && it.id !in extendedBaselineVirtualIds }
+                if (created != null) {
+                    val edge = stNow.extendedDisplayEdge
+                    _ui.update {
+                        if (sessionGen.get() != sessionToken) it
+                        else it.copy(
+                            extendedDisplayPending = false,
+                            extendedVirtualId = created.id,
+                        )
+                    }
+                    sessionCtrlExecutor.execute {
+                        if (sessionGen.get() == sessionToken) {
+                            RcNative.nativeSetDisplayEdge(created.id, edge.wireValue)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1746,7 +1969,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onVdisplayError(sessionToken: Long, message: String) {
         if (sessionGen.get() != sessionToken) return
         if (message.isNotEmpty()) {
-            _ui.update { it.copy(vdisplayError = message) }
+            val wasPendingExt = _ui.value.extendedDisplayPending
+            if (wasPendingExt) {
+                extendedCreateDispatched = false
+                pendingExtendedMuteAudio = false
+            }
+            _ui.update {
+                it.copy(
+                    vdisplayError = message,
+                    extendedDisplayPending = false,
+                    extendedDisplayMode = if (wasPendingExt) false else it.extendedDisplayMode,
+                )
+            }
             mainHandler.post { showToast(message) }
         }
     }

@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.rc.android.input.ExternalMouseButtons
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.TouchpadTransform
 import com.rc.android.model.HostCursor
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
@@ -73,6 +74,7 @@ internal class FullscreenGestureBridge(
     val onMouseMove: (Float, Float) -> Unit,
     val onMouseButton: (Int, Boolean) -> Unit,
     val onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
+    val currentStylusMeta: () -> Triple<Int, Int, Boolean> = { Triple(0, 0, false) },
     val onWheel: (Int, Boolean) -> Unit,
     val onReleaseModifiers: () -> Unit,
     val onToggleKeyboard: () -> Unit,
@@ -84,12 +86,31 @@ internal fun Modifier.externalMousePointerInput(
     bridge: FullscreenGestureBridge,
 ): Modifier = this.pointerInput(externalMouseState) {
     awaitPointerEventScope {
+        var lastRawMousePos: Offset? = null
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Initial)
+            // Forward S Pen / stylus hover (phase 0) with live tilt & barrel button state.
+            val stylusHover = event.changes.firstOrNull {
+                (it.type == PointerType.Stylus || it.type == PointerType.Eraser) && !it.pressed
+            }
+            if (stylusHover != null && (event.type == PointerEventType.Enter || event.type == PointerEventType.Move)) {
+                bridge.liveMapToStream(stylusHover.position, true)?.let { (nx, ny) ->
+                    val (tx, ty, barrelRaw) = bridge.currentStylusMeta()
+                    val barrel = barrelRaw || event.buttons.isSecondaryPressed
+                    val flags = (if (stylusHover.type == PointerType.Eraser) 2 else 0) or (if (barrel) 1 else 0)
+                    bridge.onPen(0, nx, ny, 0f, tx, ty, flags)
+                }
+                continue
+            }
             val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
             // Ordinary events still belong to this handler until the OS grants capture.
-            if (gameMouse?.granted == true) continue
+            if (gameMouse?.granted == true) {
+                lastRawMousePos = null
+                continue
+            }
             val now = SystemClock.uptimeMillis()
+            val st = bridge.currentState()
+            val uncapturedRotDeg = TouchpadTransform.resolveUncapturedRotationDegrees(st.touchpadRotation)
             val buttons = ExternalMouseButtons.fromFlags(
                 primary = event.buttons.isPrimaryPressed,
                 secondary = event.buttons.isSecondaryPressed,
@@ -99,7 +120,31 @@ internal fun Modifier.externalMousePointerInput(
             )
 
             fun moveMouseTo(pos: Offset) {
-                bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
+                if (uncapturedRotDeg == 0) {
+                    lastRawMousePos = pos
+                    bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
+                        bridge.setCursorNorm(nx, ny)
+                        bridge.setLastTapNorm(nx, ny)
+                        bridge.onMouseMove(nx, ny)
+                    }
+                    return
+                }
+                val prev = lastRawMousePos
+                lastRawMousePos = pos
+                if (prev == null) {
+                    bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
+                        bridge.setCursorNorm(nx, ny)
+                        bridge.setLastTapNorm(nx, ny)
+                        bridge.onMouseMove(nx, ny)
+                    }
+                    return
+                }
+                val (rx, ry) = TouchpadTransform.rotateDelta(pos.x - prev.x, pos.y - prev.y, uncapturedRotDeg)
+                if (rx != 0f || ry != 0f) {
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val h = size.height.toFloat().coerceAtLeast(1f)
+                    val nx = (bridge.cursorNormX() + rx / w).coerceIn(0f, 1f)
+                    val ny = (bridge.cursorNormY() + ry / h).coerceIn(0f, 1f)
                     bridge.setCursorNorm(nx, ny)
                     bridge.setLastTapNorm(nx, ny)
                     bridge.onMouseMove(nx, ny)
@@ -122,7 +167,22 @@ internal fun Modifier.externalMousePointerInput(
                     }
                 }
                 PointerEventType.Exit -> {
+                    lastRawMousePos = null
                     bridge.onExternalMouseActiveChange(false)
+                }
+                PointerEventType.Scroll -> {
+                    val delta = mouseChange.scrollDelta
+                    val (sh, sv) = TouchpadTransform.transformScroll(
+                        hScroll = delta.x,
+                        vScroll = -delta.y,
+                        degrees = uncapturedRotDeg,
+                        naturalScroll = st.naturalScroll,
+                    )
+                    val v = (sv * 120f).roundToInt()
+                    val h = (sh * 120f).roundToInt()
+                    if (v != 0) bridge.onWheel(v, false)
+                    if (h != 0) bridge.onWheel(h, true)
+                    mouseChange.consume()
                 }
                 PointerEventType.Press -> {
                     bridge.onExternalMouseActiveChange(true)
@@ -357,12 +417,14 @@ internal fun Modifier.trackpadGestureInput(
                 return@awaitEachGesture
             }
 
-            // 1. Hardware Stylus / Pen path (PT_PEN with pressure in BOTH modes)
+            // 1. Hardware Stylus / Pen path (PT_PEN with pressure, tilt & barrel button in BOTH modes)
             if (allowDirectMultiTouch && (firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser)) {
                 trackpadCtrl.flushPendingTap()
-                val flags = if (firstDown.type == PointerType.Eraser) 2 else 0
+                val eraserBit = if (firstDown.type == PointerType.Eraser) 2 else 0
+                val (initTx, initTy, initBarrel) = bridge.currentStylusMeta()
+                val initFlags = eraserBit or (if (initBarrel) 1 else 0)
                 bridge.liveMapToStream(firstDown.position, true)?.let { (nx, ny) ->
-                    bridge.onPen(1, nx, ny, firstDown.pressure, 0, 0, flags)
+                    bridge.onPen(1, nx, ny, firstDown.pressure, initTx, initTy, initFlags)
                 }
                 var lastNorm = bridge.liveMapToStream(firstDown.position, true) ?: (0.5f to 0.5f)
                 try {
@@ -370,20 +432,23 @@ internal fun Modifier.trackpadGestureInput(
                         val ev = awaitPointerEvent()
                         ev.changes.forEach { it.consume() }
                         val pen = ev.changes.firstOrNull { it.id == firstDown.id } ?: ev.changes.firstOrNull()
+                        val (tx, ty, barrelRaw) = bridge.currentStylusMeta()
+                        val barrel = barrelRaw || ev.buttons.isSecondaryPressed
+                        val flags = eraserBit or (if (barrel) 1 else 0)
                         if (pen == null || !pen.pressed) {
                             val endNorm = pen?.let { bridge.liveMapToStream(it.position, true) } ?: lastNorm
-                            bridge.onPen(3, endNorm.first, endNorm.second, 0f, 0, 0, flags)
+                            bridge.onPen(3, endNorm.first, endNorm.second, 0f, tx, ty, flags)
                             break
                         }
                         for (h in pen.historical) {
                             bridge.liveMapToStream(h.position, true)?.let { (nx, ny) ->
                                 lastNorm = nx to ny
-                                bridge.onPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                                bridge.onPen(2, nx, ny, pen.pressure, tx, ty, flags)
                             }
                         }
                         bridge.liveMapToStream(pen.position, true)?.let { (nx, ny) ->
                             lastNorm = nx to ny
-                            bridge.onPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                            bridge.onPen(2, nx, ny, pen.pressure, tx, ty, flags)
                         }
                     }
                 } finally {

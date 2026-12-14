@@ -64,8 +64,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         }
     };
     let mut hello = hello.0;
-    // A viewer may ask for less access, never more than the host granted.
-    hello.vdisplay.read_only |= !auto_accept;
+    hello.vdisplay.read_only = effective_read_only(hello.vdisplay.read_only, auto_accept);
     #[cfg(linux_desktop)]
     let paired;
     #[cfg(win_mac_desktop)]
@@ -125,6 +124,27 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     }
     end_use(&mut sh.st.lock().unwrap(), lost);
     sh.changed();
+}
+
+/// Computes the effective `read_only` flag after `admit_inner` approves a desktop session.
+///
+/// On Windows and macOS, `admit_inner` only returns `Ok` after either `auto_accept`
+/// ("My devices") or an explicit local Allow click on the consent dialog, so a
+/// manually-approved interactive session must remain writable unless the viewer
+/// explicitly asked for `read_only`. Host-maintenance operations stay gated by
+/// `allow_privacy = auto_accept`. On Linux, paired non-auto peers bypass local
+/// consent UI and therefore remain view-only.
+#[cfg(any(test, feature = "desktop"))]
+pub(super) fn effective_read_only(requested: bool, auto_accept: bool) -> bool {
+    #[cfg(linux_desktop)]
+    {
+        requested || !auto_accept
+    }
+    #[cfg(not(linux_desktop))]
+    {
+        let _ = auto_accept;
+        requested
+    }
 }
 
 /// Whether a session's connection ended without a close from either side

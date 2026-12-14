@@ -1,9 +1,12 @@
 package com.rc.android.input
 
+import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -19,6 +22,8 @@ class GameMouseCapture(private val vm: RcViewModel) {
         private set
     private var onDenied: (() -> Unit)? = null
     private var returningToAbsolute = false
+    private var lastTouchpadX = Float.NaN
+    private var lastTouchpadY = Float.NaN
     private val motion = MouseDeltas(vm::sendMouseDelta)
     private val autoPolicy = AutoGameMousePolicy()
     internal val absoluteFallback get() = autoPolicy.suppressed
@@ -73,9 +78,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
         if (armed) return
         // The last hover may predate an unplug. No polling, only check on an auto request.
         if (!manual && InputDevice.getDeviceIds().none { id ->
-                InputDevice.getDevice(id)?.let { it.isExternal && !it.isVirtual &&
-                    (it.supportsSource(InputDevice.SOURCE_MOUSE) || it.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE))
-                } == true
+                TouchpadTransform.isExternalPointerDevice(InputDevice.getDevice(id))
             }) return unavailable()
         if (!root.hasFocus() && !root.requestFocus()) return unavailable()
         val view = root.findFocus() ?: return unavailable()
@@ -131,7 +134,30 @@ class GameMouseCapture(private val vm: RcViewModel) {
         view.setOnCapturedPointerListener(null)
         view.releasePointerCapture()
         motion.reset()
+        lastTouchpadX = Float.NaN
+        lastTouchpadY = Float.NaN
         if (!keepButtons) vm.externalMouseState.releaseAll(vm::sendMouseButton)
+    }
+
+    private fun resolveRotationDegrees(): Int {
+        val view = target
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view?.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            (view?.context?.getSystemService(android.content.Context.WINDOW_SERVICE) as? WindowManager)
+                ?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+        val portraitNatural = TouchpadTransform.isPortraitNaturalDisplay(
+            displayRotation = rot,
+            widthPx = view?.width ?: 0,
+            heightPx = view?.height ?: 0,
+        )
+        return TouchpadTransform.resolveCapturedRotationDegrees(
+            pref = vm.ui.value.touchpadRotation,
+            displayRotation = rot,
+            portraitNatural = portraitNatural,
+        )
     }
 
     private fun captured(e: MotionEvent): Boolean {
@@ -141,10 +167,11 @@ class GameMouseCapture(private val vm: RcViewModel) {
             release()
             return true
         }
-        // Only SOURCE_MOUSE_RELATIVE guarantees that X/Y are deltas. For an OEM
-        // event marked as an ordinary mouse use its relative axes, never its screen position.
+        // Support captured relative mice, ordinary mice, and POGO/Bluetooth touchpads (SOURCE_TOUCHPAD).
         val relative = e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
-        if (!relative && !e.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+        val touchpad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+        if (!relative && !touchpad && !e.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+        val rotDeg = resolveRotationDegrees()
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
                 if (returningToAbsolute) return true
@@ -156,16 +183,41 @@ class GameMouseCapture(private val vm: RcViewModel) {
                     dx += e.getHistoricalAxisValue(ax, i)
                     dy += e.getHistoricalAxisValue(ay, i)
                 }
-                motion.add(dx, dy)
+                // Some OEM touchpads (e.g. Samsung Book Cover POGO touchpad in pointer-capture mode)
+                // emit absolute pad coordinates in AXIS_X/AXIS_Y with zero AXIS_RELATIVE_X/Y.
+                if (touchpad && dx == 0f && dy == 0f) {
+                    val curX = e.x
+                    val curY = e.y
+                    if (!lastTouchpadX.isNaN() && !lastTouchpadY.isNaN()) {
+                        dx = curX - lastTouchpadX
+                        dy = curY - lastTouchpadY
+                    }
+                    lastTouchpadX = curX
+                    lastTouchpadY = curY
+                }
+                val (rx, ry) = TouchpadTransform.rotateDelta(dx, dy, rotDeg)
+                motion.add(rx, ry)
             }
             MotionEvent.ACTION_SCROLL -> {
-                val v = (e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).toInt()
-                val h = (e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120).toInt()
+                val rawH = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val rawV = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val (sh, sv) = TouchpadTransform.transformScroll(rawH, rawV, rotDeg, state.naturalScroll)
+                val v = (sv * 120f).toInt()
+                val h = (sh * 120f).toInt()
                 if (v != 0) vm.sendWheel(v, false)
                 if (h != 0) vm.sendWheel(h, true)
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                if (touchpad) {
+                    if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                        lastTouchpadX = e.x
+                        lastTouchpadY = e.y
+                    } else if (e.actionMasked == MotionEvent.ACTION_UP) {
+                        lastTouchpadX = Float.NaN
+                        lastTouchpadY = Float.NaN
+                    }
+                }
                 val mask = e.buttonState
                 fun has(bit: Int) = mask and bit != 0
                 val buttons = ExternalMouseButtons.fromFlags(has(MotionEvent.BUTTON_PRIMARY),
@@ -175,7 +227,11 @@ class GameMouseCapture(private val vm: RcViewModel) {
                     vm.externalMouseState.onPress(buttons, e.eventTime, vm::sendMouseButton)
                 else vm.externalMouseState.onRelease(buttons.isNotEmpty(), buttons, e.eventTime, vm::sendMouseButton)
             }
-            MotionEvent.ACTION_CANCEL -> releaseByUser()
+            MotionEvent.ACTION_CANCEL -> {
+                lastTouchpadX = Float.NaN
+                lastTouchpadY = Float.NaN
+                releaseByUser()
+            }
         }
         return true
     }

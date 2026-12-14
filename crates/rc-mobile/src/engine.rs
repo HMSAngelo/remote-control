@@ -1738,6 +1738,12 @@ impl Engine {
         }
     }
 
+    pub fn set_display_edge(&self, id: String, edge: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetDisplayEdge { monitor_id: id, edge });
+        }
+    }
+
     pub fn set_remember_monitor_dpi(&self, id_hex: &str, token: u64, enabled: bool) {
         let dpi = enabled.then(|| self.inner.session_monitor_dpi.lock().unwrap().clone());
         self.save_display_setting(id_hex, token, |p| {

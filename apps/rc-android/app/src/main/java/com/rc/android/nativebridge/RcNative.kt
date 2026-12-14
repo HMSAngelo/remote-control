@@ -79,6 +79,7 @@ object RcNative {
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
+    external fun nativeSetDisplayEdge(monitorId: String, edge: Int)
     external fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean)
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)

@@ -640,6 +640,7 @@ impl VideoTx {
                 }
                 last_path = (k, addr);
             }
+            s.rc.set_lan_hint(k == net::PathKind::Direct && rtt < 12.0);
             let red_lv = s.red_ctrl.tick(now_ms);
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
             let rate = s.rc.update(now);

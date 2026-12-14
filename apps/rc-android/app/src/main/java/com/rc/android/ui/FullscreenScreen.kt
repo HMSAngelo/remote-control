@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.MotionEvent
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.ViewTreeObserver
@@ -101,10 +102,13 @@ import com.rc.android.input.GameMouseCapture
 import com.rc.android.input.GameMouseCursor
 import com.rc.android.input.HapticRole
 import com.rc.android.input.HapticStyle
+import com.rc.android.input.TouchpadRotation
+import com.rc.android.input.TouchpadTransform
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.input.VirtualGamepadLayoutStore
 import com.rc.android.input.gameMouseCursor
+import com.rc.android.model.ExtendedDisplayEdge
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -149,6 +153,10 @@ fun FullscreenScreen(
     onSetAudioChannels: (Int) -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCreateFollowVirtualDisplay: () -> Unit = {},
+    onToggleExtendedDisplay: () -> Unit = {},
+    onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
+    onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
+    onSetNaturalScroll: (Boolean) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -701,19 +709,23 @@ fun FullscreenScreen(
         }
     }
 
-    LaunchedEffect(lastCapsuleTouchMs, menuExpanded, inputBarOpen) {
+    LaunchedEffect(lastCapsuleTouchMs, menuExpanded, inputBarOpen, state.extendedDisplayMode) {
         if (menuExpanded || inputBarOpen) {
             capsuleDimmed = false
         } else {
             // Wake only for a fresh capsule tap; touching the remote screen immediately dims/tucks it away.
             if (System.currentTimeMillis() - lastCapsuleTouchMs < 400L) capsuleDimmed = false
-            delay(3_500L)
+            delay(if (state.extendedDisplayMode) 1_800L else 3_500L)
             capsuleDimmed = true
         }
     }
 
     val capsuleAlpha by animateFloatAsState(
-        targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.62f else 1f,
+        targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) {
+            if (state.extendedDisplayMode) 0.36f else 0.62f
+        } else {
+            1f
+        },
         animationSpec = tween(220),
         label = "capsuleAlpha",
     )
@@ -977,6 +989,7 @@ fun FullscreenScreen(
     }
 
     val currentToggleKeyboard by rememberUpdatedState { toggleKeyboard() }
+    val stylusMetaHolder = remember { arrayOf(Triple(0, 0, false)) }
     val gestureBridge = remember(scope, density, haptics, doubleTapMaxDistPx, pinchSlopPx, hostCursor) {
         FullscreenGestureBridge(
             scope = scope,
@@ -1028,6 +1041,7 @@ fun FullscreenScreen(
             onPen = { kind, nx, ny, pressure, tiltX, tiltY, flags ->
                 currentOnPen(kind, nx, ny, pressure, tiltX, tiltY, flags)
             },
+            currentStylusMeta = { stylusMetaHolder[0] },
             onWheel = { delta, horiz -> currentOnWheel(delta, horiz) },
             onReleaseModifiers = ::releaseArmedModifiers,
             onToggleKeyboard = { currentToggleKeyboard() },
@@ -1100,6 +1114,18 @@ fun FullscreenScreen(
                         if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
                         overrideDescendants = true,
                     )
+                    .pointerInteropFilter { ev ->
+                        val tool = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+                        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+                            val (tx, ty) = TouchpadTransform.stylusTiltDegrees(
+                                tiltRad = ev.getAxisValue(MotionEvent.AXIS_TILT),
+                                orientationRad = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION),
+                            )
+                            val barrel = (ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+                            stylusMetaHolder[0] = Triple(tx, ty, barrel)
+                        }
+                        false
+                    }
                     .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge)
                     .then(
                         if (nativeInteractive) {
@@ -1320,6 +1346,13 @@ fun FullscreenScreen(
                     onMenuExpandedChange(false)
                     onCreateFollowVirtualDisplay()
                 },
+                onToggleExtendedDisplay = {
+                    onMenuExpandedChange(false)
+                    onToggleExtendedDisplay()
+                },
+                onSetExtendedDisplayEdge = onSetExtendedDisplayEdge,
+                onSetTouchpadRotation = onSetTouchpadRotation,
+                onSetNaturalScroll = onSetNaturalScroll,
                 onOpenCreateVirtualDisplay = {
                     onMenuExpandedChange(false)
                     onOpenCreateVirtualDisplay()

@@ -1,0 +1,83 @@
+﻿#define MyAppName "Remote Control"
+#define MyAppVersion "1.7.0"
+#define MyAppPublisher "Remote Control"
+#define MyAppExeName "remote-control.exe"
+#define MyAppSourceExe "..\dist\remote-control-v" + MyAppVersion + "-windows-x64.exe"
+
+[Setup]
+AppId={{7E8E7A2B-4F31-4B62-9C7C-9A0E8B3D2C10}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} v{#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+OutputDir=..\dist
+OutputBaseFilename=RemoteControl-v{#MyAppVersion}-Setup-x64
+SetupIconFile=..\apps\remote-control\assets\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern dynamic
+CloseApplications=force
+RestartApplications=no
+ShowLanguageDialog=auto
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+chinesesimplified.TaskDesktop=创建桌面快捷方式
+chinesesimplified.TaskService=安装后台服务（支持开机自启、锁屏 / UAC 远程与 Ctrl+Alt+Del）
+chinesesimplified.TaskVdisplay=安装 SudoVDA 虚拟屏驱动（支持无线副屏、自适应分辨率虚拟屏与隐私屏）
+chinesesimplified.InstallingService=正在注册并启动 Remote Control 后台服务...
+chinesesimplified.InstallingVdisplay=正在安装 SudoVDA 虚拟屏驱动...
+chinesesimplified.GroupOptions=安装选项：
+english.TaskDesktop=Create a desktop shortcut
+english.TaskService=Install background service (auto-start, lock/UAC screen & Ctrl+Alt+Del)
+english.TaskVdisplay=Install SudoVDA virtual display driver (wireless secondary display & privacy screen)
+english.InstallingService=Installing and starting Remote Control background service...
+english.InstallingVdisplay=Installing SudoVDA virtual display driver...
+english.GroupOptions=Installation options:
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:GroupOptions}"
+Name: "installservice"; Description: "{cm:TaskService}"; GroupDescription: "{cm:GroupOptions}"
+Name: "installvdisplay"; Description: "{cm:TaskVdisplay}"; GroupDescription: "{cm:GroupOptions}"
+
+[Files]
+Source: "{#MyAppSourceExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated; Tasks: installservice
+Filename: "{app}\{#MyAppExeName}"; Parameters: "vdisplay install"; StatusMsg: "{cm:InstallingVdisplay}"; Flags: runhidden waituntilterminated; Tasks: installvdisplay
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "uninstall-service"; RunOnceId: "UninstallRCService"; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "stop remote-control"; RunOnceId: "StopRCService"; Flags: runhidden waituntilterminated
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Stop any previously installed remote-control Windows service cleanly so
+  // upgrades from portable or older versions never fail on locked binaries.
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop remote-control', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Sleep(1500);
+  end;
+end;

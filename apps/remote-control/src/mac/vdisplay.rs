@@ -300,6 +300,8 @@ impl VirtualDisplayManager {
 
     pub fn restore_persistent(&self) {}
 
+    pub fn restore_persistent_if_headless(&self) {}
+
     pub fn driver_state(&self, _fresh: bool) -> DriverState {
         DriverState::NotInstalled
     }
@@ -342,6 +344,13 @@ impl VirtualDisplayManager {
     pub fn on_peer_connected(&self, _peer_id: &str) {}
 
     pub fn on_peer_disconnected(&self, _peer_id: &str, _protected: &[String]) {}
+
+    pub fn on_peer_disconnected_with_grace(
+        &self,
+        _peer_id: &str,
+        _protected: &[String],
+        _grace: Duration,
+    ) {}
 
     pub fn remove_auto_displays(&self) -> usize {
         0

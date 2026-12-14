@@ -864,6 +864,18 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonito
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDisplayEdge(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id: JString<'_>,
+    edge: jint,
+) {
+    if let (Some(eng), Ok(edge)) = (get_engine(), u8::try_from(edge)) {
+        eng.set_display_edge(jstr(&mut env, id), edge);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememberMonitorDpi(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,

@@ -1626,3 +1626,139 @@ pub(super) fn restore_other_display_hz(
     }
     changed
 }
+
+/// Computes the `(x, y)` coordinates for placing a `vw x vh` extended display
+/// flush along `edge` (`0=Right, 1=Left, 2=Top, 3=Bottom`) relative to a primary
+/// monitor anchored at `(0, 0)` of size `prim_w x prim_h`.
+pub(crate) fn compute_relative_display_pos(
+    prim_w: u32,
+    prim_h: u32,
+    vw: u32,
+    vh: u32,
+    edge: u8,
+) -> (i32, i32) {
+    match edge {
+        crate::proto::DISPLAY_EDGE_LEFT => (-(vw as i32), (prim_h as i32 - vh as i32) / 2),
+        crate::proto::DISPLAY_EDGE_TOP => ((prim_w as i32 - vw as i32) / 2, -(vh as i32)),
+        crate::proto::DISPLAY_EDGE_BOTTOM => ((prim_w as i32 - vw as i32) / 2, prim_h as i32),
+        _ => (prim_w as i32, (prim_h as i32 - vh as i32) / 2),
+    }
+}
+
+/// Computes a non-overlapping `(x, y)` placement for a `vw x vh` display along `edge`
+/// relative to the primary monitor inside `others` (all other active displays).
+/// If placing adjacent to primary would overlap another monitor, shifts flush past
+/// the outer boundary of `others` on that edge so Windows CCD always accepts it.
+pub(crate) fn compute_non_overlapping_edge_pos(
+    others: &[RECT],
+    vw: u32,
+    vh: u32,
+    edge: u8,
+) -> (i32, i32) {
+    let prim = others
+        .iter()
+        .copied()
+        .find(|r| r.left == 0 && r.top == 0)
+        .or_else(|| others.first().copied())
+        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+    let prim_w = (prim.right - prim.left).max(1) as u32;
+    let prim_h = (prim.bottom - prim.top).max(1) as u32;
+    let (mut x, mut y) = compute_relative_display_pos(prim_w, prim_h, vw, vh, edge);
+    x += prim.left;
+    y += prim.top;
+    let candidate = RECT {
+        left: x,
+        top: y,
+        right: x + vw as i32,
+        bottom: y + vh as i32,
+    };
+    if !others.iter().any(|&o| rects_overlap(candidate, o)) {
+        return (x, y);
+    }
+    match edge {
+        crate::proto::DISPLAY_EDGE_LEFT => {
+            let min_left = others.iter().map(|r| r.left).min().unwrap_or(0);
+            (min_left - vw as i32, y)
+        }
+        crate::proto::DISPLAY_EDGE_TOP => {
+            let min_top = others.iter().map(|r| r.top).min().unwrap_or(0);
+            (x, min_top - vh as i32)
+        }
+        crate::proto::DISPLAY_EDGE_BOTTOM => {
+            let max_bottom = others.iter().map(|r| r.bottom).max().unwrap_or(0);
+            (x, max_bottom)
+        }
+        _ => {
+            let max_right = others.iter().map(|r| r.right).max().unwrap_or(0);
+            (max_right, y)
+        }
+    }
+}
+
+/// Repositions an active display `vdisp_name` flush against the requested `edge`
+/// (`0=Right, 1=Left, 2=Top, 3=Bottom`) of the host's primary display without
+/// changing resolutions, refresh rates, or which monitor is primary.
+pub(super) fn position_display_relative_to_primary(vdisp_name: &str, edge: u8) -> Result<()> {
+    let Some(cur) = query_display_mode(vdisp_name) else {
+        bail!("虚拟屏当前未激活，无法调整位置 / Virtual display {vdisp_name} is not active");
+    };
+    let mut others: Vec<RECT> = Vec::new();
+    for p in list_active_paths() {
+        if p.device_name.eq_ignore_ascii_case(vdisp_name) {
+            continue;
+        }
+        if let Some(m) = query_display_mode(&p.device_name) {
+            if !others.contains(&m.rect) {
+                others.push(m.rect);
+            }
+        }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    let (x, y) = compute_non_overlapping_edge_pos(&others, cur.width, cur.height, edge);
+    if cur.rect.left == x && cur.rect.top == y {
+        return Ok(());
+    }
+    let plan = LayoutPlan {
+        other_moves: Vec::new(),
+        vdisp_change: Some(VirtualDisplayChange {
+            x,
+            y,
+            set_primary: false,
+            apply_mode: false,
+        }),
+    };
+    apply_layout_plan(vdisp_name, cur.width, cur.height, cur.hz, &plan, false)?;
+    log!("vdisplay: repositioned {vdisp_name} to edge {edge} ({x}, {y})");
+    Ok(())
+}
+
+#[cfg(test)]
+mod edge_position_tests {
+    use super::*;
+    use crate::proto::{
+        DISPLAY_EDGE_BOTTOM, DISPLAY_EDGE_LEFT, DISPLAY_EDGE_RIGHT, DISPLAY_EDGE_TOP,
+    };
+
+    #[test]
+    fn relative_display_positions_center_on_all_four_edges() {
+        // Primary laptop 2560x1600, Samsung Tab S8+ virtual display 2800x1752.
+        assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_RIGHT), (2560, -76));
+        assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_LEFT), (-2800, -76));
+        assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_TOP), (-120, -1752));
+        assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_BOTTOM), (-120, 1600));
+    }
+
+    #[test]
+    fn multi_monitor_edge_placement_avoids_overlap() {
+        let others = vec![
+            RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            RECT { left: 2560, top: 0, right: 4480, bottom: 1080 },
+        ];
+        // Right edge is occupied by the second physical monitor -> shifts past 4480.
+        assert_eq!(compute_non_overlapping_edge_pos(&others, 2800, 1752, DISPLAY_EDGE_RIGHT), (4480, -76));
+        // Left edge is free -> sits directly to the left of primary.
+        assert_eq!(compute_non_overlapping_edge_pos(&others, 2800, 1752, DISPLAY_EDGE_LEFT), (-2800, -76));
+    }
+}

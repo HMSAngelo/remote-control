@@ -1,6 +1,6 @@
 use super::*;
 use super::hosting::{
-    LINGER, can_yield_idle_hosting, lan_consent_expired,
+    LINGER, can_yield_idle_hosting, effective_read_only, lan_consent_expired,
     should_prompt_remember_popup, transport_lost,
 };
 use super::lifecycle::{
@@ -857,6 +857,21 @@ fn idle_linger_yields_to_auto_accept_device_only() {
     assert!(can_yield_idle_hosting(a, 0, b, true));
     // Same device uses the normal re-entry arm rather than yielding.
     assert!(!can_yield_idle_hosting(a, 0, a, true));
+}
+
+#[test]
+fn approved_consent_session_is_writable_on_windows_and_macos() {
+    // Explicit viewer --view-only always stays read-only.
+    assert!(effective_read_only(true, true));
+    assert!(effective_read_only(true, false));
+    // Auto-accept ("My devices") writable session stays writable.
+    assert!(!effective_read_only(false, true));
+    // Manually approved Windows/macOS consent session (auto_accept=false) must
+    // stay writable so mouse/touch/keyboard input is not silently dropped.
+    #[cfg(not(linux_desktop))]
+    assert!(!effective_read_only(false, false));
+    #[cfg(linux_desktop)]
+    assert!(effective_read_only(false, false));
 }
 
 /// Regression test: once A tells B it was deleted via `REFUSE_FORGOTTEN`

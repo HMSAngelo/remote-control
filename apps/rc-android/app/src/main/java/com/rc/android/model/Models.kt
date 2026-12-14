@@ -1,6 +1,7 @@
 package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.rc.android.input.TouchpadRotation
 import java.util.Locale
 
 enum class AppLayer {
@@ -48,6 +49,24 @@ enum class FullscreenOrientation(val prefValue: String) {
             "landscape" -> Landscape
             "portrait" -> Portrait
             else -> Auto
+        }
+    }
+}
+
+/** Placement edge of the wireless secondary display relative to the host's primary monitor. */
+enum class ExtendedDisplayEdge(val wireValue: Int, val prefValue: String) {
+    Left(1, "left"),
+    Right(0, "right"),
+    Top(2, "top"),
+    Bottom(3, "bottom"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): ExtendedDisplayEdge = when (raw) {
+            "left" -> Left
+            "top" -> Top
+            "bottom" -> Bottom
+            else -> Right
         }
     }
 }
@@ -488,6 +507,12 @@ data class RcUiState(
     /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
     val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
+    val touchpadRotation: TouchpadRotation = TouchpadRotation.Auto,
+    val naturalScroll: Boolean = false,
+    val extendedDisplayEdge: ExtendedDisplayEdge = ExtendedDisplayEdge.Right,
+    val extendedDisplayMode: Boolean = false,
+    val extendedDisplayPending: Boolean = false,
+    val extendedVirtualId: String? = null,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
@@ -549,5 +574,8 @@ data class RcUiState(
         cursorVisible = true,
         cursorMetaKind = 0,
         remoteRelativeMouse = false,
+        extendedDisplayMode = false,
+        extendedDisplayPending = false,
+        extendedVirtualId = null,
     )
 }

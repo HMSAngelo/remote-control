@@ -127,6 +127,7 @@ fun DevicesScreen(
     openAddSheetTrigger: Int = 0,
     animationsActive: Boolean = true,
     onSelectDevice: (DeviceItem) -> Unit,
+    onConnectExtendedDisplay: (DeviceItem) -> Unit = {},
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
@@ -402,6 +403,7 @@ fun DevicesScreen(
                                     },
                                     onCancelRename = { renamingDeviceId = null },
                                     onSelectDevice = onSelectDevice,
+                                    onConnectExtendedDisplay = onConnectExtendedDisplay,
                                     onRememberDevice = onRememberDevice,
                                     onAgreeRemember = onAgreeRemember,
                                     onRefuseRemember = onRefuseRemember,
@@ -456,6 +458,7 @@ fun DevicesScreen(
                                     },
                                     onCancelRename = { renamingDeviceId = null },
                                     onSelectDevice = onSelectDevice,
+                                    onConnectExtendedDisplay = onConnectExtendedDisplay,
                                     onRememberDevice = onRememberDevice,
                                     onAgreeRemember = onAgreeRemember,
                                     onRefuseRemember = onRefuseRemember,
@@ -932,6 +935,7 @@ private fun DeviceGroupSection(
     onCommitRename: (DeviceItem, String) -> Unit,
     onCancelRename: () -> Unit,
     onSelectDevice: (DeviceItem) -> Unit,
+    onConnectExtendedDisplay: (DeviceItem) -> Unit = {},
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
@@ -967,6 +971,7 @@ private fun DeviceGroupSection(
                                     onCommitRename = { onCommitRename(device, it) },
                                     onCancelRename = onCancelRename,
                                     onSelect = { onSelectDevice(device) },
+                                    onExtendDisplay = { onConnectExtendedDisplay(device) },
                                     onRemember = { onRememberDevice(device) },
                                     onAgree = { onAgreeRemember(device) },
                                     onRefuse = { onRefuseRemember(device) },
@@ -994,6 +999,7 @@ private fun DeviceGroupSection(
                         onCommitRename = { onCommitRename(device, it) },
                         onCancelRename = onCancelRename,
                         onSelect = { onSelectDevice(device) },
+                        onExtendDisplay = { onConnectExtendedDisplay(device) },
                         onRemember = { onRememberDevice(device) },
                         onAgree = { onAgreeRemember(device) },
                         onRefuse = { onRefuseRemember(device) },
@@ -1019,6 +1025,7 @@ private fun DeviceRow(
     onCommitRename: (String) -> Unit,
     onCancelRename: () -> Unit,
     onSelect: () -> Unit,
+    onExtendDisplay: () -> Unit = {},
     onRemember: () -> Unit,
     onAgree: () -> Unit,
     onRefuse: () -> Unit,
@@ -1246,6 +1253,14 @@ private fun DeviceRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (device.isOnline && device.form != "phone" && device.form != "tablet") {
+                        RowPillButton(
+                            label = if (s.isEn) "Extend" else "副屏",
+                            fg = c.accent,
+                            bg = c.bgField,
+                            onClick = onExtendDisplay,
+                        )
+                    }
                     if (!device.remembered && device.isOnline) {
                         RowPillButton(
                             label = s.btnRemember,

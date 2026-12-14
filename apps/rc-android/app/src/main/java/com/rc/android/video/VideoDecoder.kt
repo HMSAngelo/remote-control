@@ -539,6 +539,16 @@ class VideoDecoder(
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    runCatching {
+                        val maxRate = caps?.videoCapabilities?.supportedFrameRates?.upper?.coerceIn(60, 240) ?: 240
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, maxRate)
+                    }
+                    // Qualcomm Snapdragon low-latency zero-reorder decode hints (e.g. Tab S8+ SD 8 Gen 1).
+                    val codecLower = mc.name.lowercase()
+                    if ("qti" in codecLower || "qcom" in codecLower) {
+                        runCatching { setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
+                        runCatching { setInteger("vendor.qti-ext-dec-picture-order.enable", 1) }
+                    }
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, targetInputBytes)
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)

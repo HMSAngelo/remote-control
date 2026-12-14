@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.TouchpadTransform
 import com.rc.android.model.AppLayer
 import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.SessionPhase
@@ -364,6 +365,10 @@ class MainActivity : ComponentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.connectToDevice(dev, w, h, currentScreenHz())
                                     },
+                                    onConnectExtendedDisplay = { dev ->
+                                        val (w, h) = currentScreenPixels()
+                                        vm.connectAsExtendedDisplay(dev, w, h, currentScreenHz())
+                                    },
                                     onRememberDevice = { vm.rememberDevice(it.id) },
                                     onAgreeRemember = { vm.agreeRemember(it.id) },
                                     onRefuseRemember = { vm.refuseRemember(it.id) },
@@ -490,6 +495,13 @@ class MainActivity : ComponentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.createFollowVirtualDisplay(w, h, currentScreenHz())
                                     },
+                                    onToggleExtendedDisplay = {
+                                        val (w, h) = currentScreenPixels()
+                                        vm.toggleExtendedDisplayMode(w, h, currentScreenHz())
+                                    },
+                                    onSetExtendedDisplayEdge = { vm.setExtendedDisplayEdge(it) },
+                                    onSetTouchpadRotation = { vm.setTouchpadRotation(it) },
+                                    onSetNaturalScroll = { vm.setNaturalScroll(it) },
                                     onOpenCreateVirtualDisplay = {
                                         val (w, h) = currentScreenPixels()
                                         vm.refreshPhoneDisplaySpec(w, h, currentScreenHz())
@@ -727,11 +739,16 @@ class MainActivity : ComponentActivity() {
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
-        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && TouchpadTransform.isExternalPointerEvent(ev)) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
-                    val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
-                    val h = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).toInt()
+                    val st = vm.ui.value
+                    val rotDeg = TouchpadTransform.resolveUncapturedRotationDegrees(st.touchpadRotation)
+                    val rawH = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val rawV = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val (sh, sv) = TouchpadTransform.transformScroll(rawH, rawV, rotDeg, st.naturalScroll)
+                    val v = (sv * 120f).toInt()
+                    val h = (sh * 120f).toInt()
                     if (v != 0) vm.sendWheel(v, horizontal = false)
                     if (h != 0) vm.sendWheel(h, horizontal = true)
                     return true
@@ -773,7 +790,7 @@ class MainActivity : ComponentActivity() {
         }
         if (
             vm.ui.value.layer == AppLayer.Fullscreen &&
-            (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) &&
+            TouchpadTransform.isExternalPointerKeyEvent(event) &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
             val isDown = event.action == KeyEvent.ACTION_DOWN
@@ -796,6 +813,24 @@ class MainActivity : ComponentActivity() {
                 keyCode = event.keyCode,
             )
         ) {
+            // Samsung POGO Book Cover dedicated Language / IME switch key -> Win+Space (or Ctrl+Space on Mac)
+            if (event.keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH ||
+                event.keyCode == KeyEvent.KEYCODE_SWITCH_CHARSET
+            ) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val mod = if (vm.ui.value.hostMac) com.rc.android.ui.MacScan.CONTROL else com.rc.android.ui.Scan.WIN
+                    vm.tapChord(mod, com.rc.android.ui.Scan.SPACE)
+                }
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_MULTIPLE) {
+                @Suppress("DEPRECATION")
+                val chars = event.characters
+                if (!chars.isNullOrEmpty()) {
+                    vm.sendText(chars)
+                    return true
+                }
+            }
             val scan = androidKeyToWindowsScan(event.keyCode)
             if (scan != 0) {
                 when (event.action) {
@@ -885,7 +920,29 @@ class MainActivity : ComponentActivity() {
         KeyEvent.KEYCODE_F12 -> 0x58
         KeyEvent.KEYCODE_CTRL_RIGHT -> 0xE01D
         KeyEvent.KEYCODE_ALT_RIGHT -> 0xE038
-        KeyEvent.KEYCODE_META_LEFT -> 0xE05B
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_SEARCH -> 0xE05B
+        KeyEvent.KEYCODE_META_RIGHT -> 0xE05C
+        KeyEvent.KEYCODE_MENU -> 0xE05D
+        KeyEvent.KEYCODE_SYSRQ -> 0xE037
+        KeyEvent.KEYCODE_SCROLL_LOCK -> 0x46
+        KeyEvent.KEYCODE_BREAK -> 0x45
+        KeyEvent.KEYCODE_NUM_LOCK -> 0xE045
+        KeyEvent.KEYCODE_NUMPAD_0 -> 0x52
+        KeyEvent.KEYCODE_NUMPAD_1 -> 0x4F
+        KeyEvent.KEYCODE_NUMPAD_2 -> 0x50
+        KeyEvent.KEYCODE_NUMPAD_3 -> 0x51
+        KeyEvent.KEYCODE_NUMPAD_4 -> 0x4B
+        KeyEvent.KEYCODE_NUMPAD_5 -> 0x4C
+        KeyEvent.KEYCODE_NUMPAD_6 -> 0x4D
+        KeyEvent.KEYCODE_NUMPAD_7 -> 0x47
+        KeyEvent.KEYCODE_NUMPAD_8 -> 0x48
+        KeyEvent.KEYCODE_NUMPAD_9 -> 0x49
+        KeyEvent.KEYCODE_NUMPAD_ADD -> 0x4E
+        KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 0x4A
+        KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> 0x37
+        KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 0xE035
+        KeyEvent.KEYCODE_NUMPAD_DOT -> 0x53
+        KeyEvent.KEYCODE_NUMPAD_EQUALS -> 0x0D
         KeyEvent.KEYCODE_DPAD_UP -> 0xE048
         KeyEvent.KEYCODE_DPAD_DOWN -> 0xE050
         KeyEvent.KEYCODE_DPAD_LEFT -> 0xE04B

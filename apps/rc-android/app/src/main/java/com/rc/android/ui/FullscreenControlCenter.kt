@@ -96,9 +96,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.input.TouchpadRotation
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.model.AudioState
+import com.rc.android.model.ExtendedDisplayEdge
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -134,6 +136,10 @@ internal fun FullscreenControlCenterPopover(
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCreateFollowVirtualDisplay: () -> Unit = {},
+    onToggleExtendedDisplay: () -> Unit = {},
+    onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
+    onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
+    onSetNaturalScroll: (Boolean) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -226,6 +232,8 @@ internal fun FullscreenControlCenterPopover(
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                         onToggleStatsHud = { on -> onUpdateQuality { it.copy(showStatsHud = on) } },
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
+                        onSetTouchpadRotation = onSetTouchpadRotation,
+                        onSetNaturalScroll = onSetNaturalScroll,
                         morphOrderCount = morphOrder.size,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
@@ -240,6 +248,8 @@ internal fun FullscreenControlCenterPopover(
                         onSelectMonitor = onSelectMonitor,
                         onCloseVirtualDisplay = onCloseVirtualDisplay,
                         onCreateFollowVirtualDisplay = onCreateFollowVirtualDisplay,
+                        onToggleExtendedDisplay = onToggleExtendedDisplay,
+                        onSetExtendedDisplayEdge = onSetExtendedDisplayEdge,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                     )
 
@@ -325,6 +335,8 @@ private fun ControlCenterRootPage(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onToggleStatsHud: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
+    onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
+    onSetNaturalScroll: (Boolean) -> Unit = {},
     morphOrderCount: Int,
     onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
@@ -530,6 +542,36 @@ private fun ControlCenterRootPage(
             onCheckedChange = onNativeMultiTouchChange,
         )
 
+        Spacer(modifier = Modifier.height(6.dp))
+        P2SectionLabel(
+            if (s.isEn) "External Touchpad Direction" else "外接触控板方向修正（解决 90° 偏移）",
+        )
+        val rotOptions = remember(s) {
+            listOf(
+                TouchpadRotation.Auto.ordinal to (if (s.isEn) "Auto" else "自动"),
+                TouchpadRotation.Deg0.ordinal to "0°",
+                TouchpadRotation.Deg90.ordinal to "90°",
+                TouchpadRotation.Deg180.ordinal to "180°",
+                TouchpadRotation.Deg270.ordinal to "270°",
+            )
+        }
+        P2SegmentedBar(
+            options = rotOptions,
+            selectedValue = state.touchpadRotation.ordinal,
+            compactText = true,
+            onSelect = { idx ->
+                val next = TouchpadRotation.entries.getOrElse(idx) { TouchpadRotation.Auto }
+                onSetTouchpadRotation(next)
+            },
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        P2ToggleRow(
+            title = if (s.isEn) "Touchpad Natural Scroll" else "外接触控板自然滚动",
+            subtitle = if (s.isEn) "Two-finger scroll follows finger movement" else "双指滑动方向与页面内容一致",
+            checked = state.naturalScroll,
+            onCheckedChange = onSetNaturalScroll,
+        )
+
         P2MenuSep()
 
         P2NavRow(
@@ -558,6 +600,8 @@ private fun ControlCenterDisplayPage(
     onSetMonitorDpi: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit,
     onCreateFollowVirtualDisplay: () -> Unit,
+    onToggleExtendedDisplay: () -> Unit = {},
+    onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
@@ -662,9 +706,44 @@ private fun ControlCenterDisplayPage(
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
-        // One-tap controller-screen-matched virtual display creation + custom spec button
+        // Wireless Secondary Display ("无线副屏") toggle + live edge placement
         if (!state.hostMac) {
             val spec = state.phoneSpec
+            P2MenuSep()
+            P2ToggleRow(
+                title = if (s.isEn) "Wireless Extended Display" else "无线副屏模式（局域网超低延迟）",
+                subtitle = if (state.extendedDisplayPending) {
+                    if (s.isEn) "Creating ${spec.width}×${spec.height} @ ${spec.hz}Hz display…"
+                    else "正在创建 ${spec.width}×${spec.height} · ${spec.hz}Hz 扩展屏…"
+                } else if (state.extendedDisplayMode) {
+                    if (s.isEn) "Active · auto-closes when disconnected"
+                    else "已启用 · 断开后自动关闭虚拟屏，不残留副屏"
+                } else {
+                    if (s.isEn) "Use this screen as a ${spec.width}×${spec.height} ${spec.hz}Hz PC monitor"
+                    else "把本机作为 ${spec.width}×${spec.height} · ${spec.hz}Hz 电脑扩展副屏"
+                },
+                checked = state.extendedDisplayMode || state.extendedDisplayPending,
+                enabled = state.sessionPhase == SessionPhase.Connected,
+                onCheckedChange = { onToggleExtendedDisplay() },
+            )
+            P2SectionLabel(if (s.isEn) "Extended Display Position" else "副屏相对主屏位置")
+            val edgeOptions = remember(s) {
+                listOf(
+                    ExtendedDisplayEdge.Left.ordinal to (if (s.isEn) "Left" else "左侧"),
+                    ExtendedDisplayEdge.Right.ordinal to (if (s.isEn) "Right" else "右侧"),
+                    ExtendedDisplayEdge.Top.ordinal to (if (s.isEn) "Top" else "上方"),
+                    ExtendedDisplayEdge.Bottom.ordinal to (if (s.isEn) "Bottom" else "下方"),
+                )
+            }
+            P2SegmentedBar(
+                options = edgeOptions,
+                selectedValue = state.extendedDisplayEdge.ordinal,
+                onSelect = { idx ->
+                    val next = ExtendedDisplayEdge.entries.getOrElse(idx) { ExtendedDisplayEdge.Right }
+                    onSetExtendedDisplayEdge(next)
+                },
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
             val matchLabel = if (s.isEn) {
                 "＋ Match Screen (${spec.width}×${spec.height} · ${spec.hz}Hz)"
             } else {

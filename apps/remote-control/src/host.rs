@@ -537,7 +537,8 @@ pub async fn session(
             privacy.lock_on_disconnect(&peer_id, disconnect_grace);
         }
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id, &privacy.restore_targets(vd));
+            let vd_grace = vdisplay_disconnect_grace(conn.close_reason().as_ref());
+            vd.on_peer_disconnected_with_grace(&peer_id, &privacy.restore_targets(vd), vd_grace);
         }
     }
     r
@@ -553,6 +554,22 @@ fn is_clean_viewer_close(reason: Option<&iroh::endpoint::ConnectionError>) -> bo
             if ac.error_code.into_inner() == 0
                 && matches!(ac.reason.as_ref(), b"bye" | b"viewer disconnected" | b"cancelled")
     )
+}
+
+/// How long virtual displays survive after a remote session ends:
+/// - Clean viewer close or explicit host disconnect (`LocallyClosed`): `0 s`
+///   so Screen 2 disappears immediately and never traps the local mouse.
+/// - QUIC idle timeout: `4 s`; transient drop / route switch: `12 s`.
+pub(crate) fn vdisplay_disconnect_grace(reason: Option<&iroh::endpoint::ConnectionError>) -> Duration {
+    if is_clean_viewer_close(reason)
+        || matches!(reason, Some(iroh::endpoint::ConnectionError::LocallyClosed))
+    {
+        Duration::ZERO
+    } else if matches!(reason, Some(iroh::endpoint::ConnectionError::TimedOut)) {
+        crate::privacy::TIMEOUT_RECONNECT_GRACE
+    } else {
+        crate::privacy::RECONNECT_GRACE
+    }
 }
 
 /// How long privacy screen should wait before locking & restoring physical
@@ -677,6 +694,9 @@ async fn stream(
     *sh.quality.lock().unwrap() = hello.quality;
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
+    log!(
+        "session permissions: peer={peer_name} read_only={read_only} allow_privacy={allow_privacy} shared={shared_services}"
+    );
 
     let active_for_peer = if shared_services {
         let (p, peer) = (privacy.clone(), peer_id.clone());
@@ -714,7 +734,12 @@ async fn stream(
     if allow_privacy && !needs_private_target && !rdp_active
         && let Some(vd) = vdisplay.clone()
     {
-        match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
+        match tokio::task::spawn_blocking(move || {
+            vd.restore_persistent();
+            vd.reconcile_displays()
+        })
+        .await
+        {
             Ok(Ok(rep)) if rep.changed() => {
                 log!("vdisplay: reconciled on connect: {rep:?}");
             }
@@ -1392,7 +1417,7 @@ enum InjectCmd {
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
-        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
+        | Msg::SetMonitorDpi { .. } | Msg::SetDisplayEdge { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
@@ -1563,7 +1588,7 @@ async fn control_loop(
                 Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
                     status: VDRIVER_FAILED, error: error.into(),
                 },
-                Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } =>
+                Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } | Msg::SetDisplayEdge { .. } =>
                     Msg::VirtualDisplayError { message: error.into() },
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
                     on: privacy.is_active(), error: error.into(), allowed: false,
@@ -1575,7 +1600,7 @@ async fn control_loop(
         }
         // Queue manual topology changes behind the initial restore snapshot.
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
-            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. })
+            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. } | Msg::SetDisplayEdge { .. })
             && let Some(task) = restore_task.take()
         {
             let _ = task.await;
@@ -1769,6 +1794,41 @@ async fn control_loop(
                 }).await?;
                 if let Err(e) = result { let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") }); }
                 let _ = wtx.send(roster);
+            }
+            Msg::SetDisplayEdge { monitor_id, edge } if shared_services && !read_only => {
+                #[cfg(windows)]
+                {
+                    let Some(vd) = vdisplay.cloned() else {
+                        let _ = wtx.send(Msg::VirtualDisplayError {
+                            message: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                        });
+                        continue;
+                    };
+                    let state = sh.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let r = vd.position_display(&monitor_id, edge);
+                        let roster = crate::monitors::refresh_after_change(&state.monitors);
+                        (r, roster)
+                    })
+                    .await;
+                    match res {
+                        Ok((Ok(()), roster)) => {
+                            let _ = wtx.send(roster);
+                            notify_detached_monitors_changed();
+                        }
+                        Ok((Err(e), roster)) => {
+                            let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
+                            let _ = wtx.send(roster);
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::VirtualDisplayError { message: format!("internal error: {e}") });
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (monitor_id, edge);
+                }
             }
             Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } if shared_services => {
                 let d_kind = if auto { DisplayKind::Auto } else { DisplayKind::Temporary };
@@ -2176,6 +2236,7 @@ mod tests {
             Msg::VirtualDisplayClose { id: "a".into() },
             Msg::VirtualDisplayDriverInstall,
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
+            Msg::SetDisplayEdge { monitor_id: "a".into(), edge: crate::proto::DISPLAY_EDGE_LEFT },
             Msg::GamepadDriverInstall,
             Msg::SetPrivacyScreen { on: false },
         ] {
@@ -2187,6 +2248,28 @@ mod tests {
         assert!(!host_message_allowed(&Msg::SendSas, true, false));
         assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));
         assert!(!host_message_allowed(&Msg::Probe { x: 1, y: 1 }, true, false));
+    }
+
+    #[test]
+    fn vdisplay_disconnect_grace_is_zero_on_clean_or_local_close() {
+        use super::vdisplay_disconnect_grace;
+        use iroh::endpoint::{ApplicationClose, ConnectionError};
+        use std::time::Duration;
+
+        let clean = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: 0u32.into(),
+            reason: b"viewer disconnected".as_slice().into(),
+        });
+        assert_eq!(vdisplay_disconnect_grace(Some(&clean)), Duration::ZERO);
+        assert_eq!(vdisplay_disconnect_grace(Some(&ConnectionError::LocallyClosed)), Duration::ZERO);
+        assert_eq!(
+            vdisplay_disconnect_grace(Some(&ConnectionError::TimedOut)),
+            crate::privacy::TIMEOUT_RECONNECT_GRACE
+        );
+        assert_eq!(
+            vdisplay_disconnect_grace(Some(&ConnectionError::Reset)),
+            crate::privacy::RECONNECT_GRACE
+        );
     }
     use iroh::{EndpointId, SecretKey};
 

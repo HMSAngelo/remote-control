@@ -1870,7 +1870,7 @@ fn flush_takeover_ctrl(
     while let Ok(msg) = ctrl_rx.try_recv() {
         match msg {
             ref input if is_common_input(input) => {}
-            Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
+            Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } | Msg::SetDisplayEdge { .. } => {}
             Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
             }

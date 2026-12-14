@@ -342,7 +342,7 @@ impl Node {
             let vd_restore = vd.clone();
             let _ = std::thread::Builder::new()
                 .name("vdisplay-restore".into())
-                .spawn(move || vd_restore.restore_persistent());
+                .spawn(move || vd_restore.restore_persistent_if_headless());
         }
         {
             // One after the other, not all at once (public relays rate-limit

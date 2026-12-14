@@ -38,7 +38,7 @@ use super::{
     topology::{
         ActivePath, CloseLayout, RetainedOutput, TargetKey, attaching_device_names_for,
         confirm_path_removed, list_active_paths, list_active_paths_result, path_key,
-        repair_and_confirm, wait_path_removed_with_ping,
+        position_display_relative_to_primary, repair_and_confirm, wait_path_removed_with_ping,
     },
 };
 use crate::{
@@ -193,7 +193,7 @@ impl VirtualDisplayManager {
 
                     if need_reconcile && !last_ping_failed && !inner.stop.load(Ordering::Relaxed) {
                         log!("vdisplay: watchdog detected ping recovery or {gap_ms} ms stall; reconciling displays");
-                        match mgr.reconcile_displays() {
+                        match mgr.reconcile_displays_background() {
                             Ok(rep) if rep.changed() => {
                                 log!("vdisplay: watchdog reconcile finished: {rep:?}");
                             }
@@ -236,6 +236,29 @@ impl VirtualDisplayManager {
             })
             .ok();
         *self.inner.watchdog.lock().unwrap() = handle;
+    }
+
+    /// Restores persistent displays saved in `vdisplays.txt` only when no physical
+    /// display is active (headless host) or a remote desktop session is already running.
+    /// On a normal desktop PC with a physical monitor and no active remote session,
+    /// saved virtual displays stay detached until a remote client connects so the local
+    /// user's cursor never drifts onto an unused virtual Screen 2.
+    pub fn restore_persistent_if_headless(&self) {
+        if crate::host::session_count() == 0 {
+            let managed = self.list();
+            if let Ok((paths, modes)) = crate::ccd::query_active_config()
+                && crate::privacy::physical_output_ready(&paths, &modes, &managed)
+            {
+                let saved_count = self.inner.state.lock().unwrap().config.displays.len();
+                if saved_count > 0 {
+                    log!(
+                        "vdisplay: physical display active with no remote session; deferring {saved_count} saved virtual display(s) until remote connect"
+                    );
+                }
+                return;
+            }
+        }
+        self.restore_persistent();
     }
 
     /// Restores all persistent displays saved in `vdisplays.txt` if the driver is installed.
@@ -368,7 +391,24 @@ impl VirtualDisplayManager {
     /// displays or overwrite Windows' persistent CCD database with a physical-off topology.
     pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
         Ok(self
-            .background(None, |_| self.reconcile_displays_inner(true, true))?
+            .background(None, |_| self.reconcile_displays_inner(true, true, true))?
+            .unwrap_or(ReconcileReport {
+                skipped: true,
+                ..Default::default()
+            }))
+    }
+
+    /// Background watchdog reconcile: avoids re-attaching saved persistent virtual
+    /// displays while idle on a host that already has a live physical monitor.
+    fn reconcile_displays_background(&self) -> Result<ReconcileReport> {
+        let restore_saved = crate::host::session_count() > 0 || {
+            let managed = self.list();
+            crate::ccd::query_active_config()
+                .map(|(paths, modes)| !crate::privacy::physical_output_ready(&paths, &modes, &managed))
+                .unwrap_or(false)
+        };
+        Ok(self
+            .background(None, |_| self.reconcile_displays_inner(true, true, restore_saved))?
             .unwrap_or(ReconcileReport {
                 skipped: true,
                 ..Default::default()
@@ -379,13 +419,14 @@ impl VirtualDisplayManager {
     /// its own transition lock before disabling physical displays, so it bypasses the
     /// background privacy guard while still serializing on `self.inner.op_lock`).
     pub(crate) fn reconcile_displays_now(&self, persist_topology: bool) -> Result<ReconcileReport> {
-        self.reconcile_displays_inner(!persist_topology, persist_topology)
+        self.reconcile_displays_inner(!persist_topology, persist_topology, true)
     }
 
     fn reconcile_displays_inner(
         &self,
         explicit_attach: bool,
         persist_topology: bool,
+        restore_saved_persistent: bool,
     ) -> Result<ReconcileReport> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !vdisplay_driver::driver_installed() {
@@ -446,7 +487,12 @@ impl VirtualDisplayManager {
             report.pruned_ephemeral += 1;
         }
 
-        for saved in plan.restore_persistent {
+        let saved_for_reconcile = if restore_saved_persistent {
+            plan.restore_persistent
+        } else {
+            Vec::new()
+        };
+        for saved in saved_for_reconcile {
             let guid = derive_persistent_guid(&self.inner.host_id, saved.slot);
             log!(
                 "vdisplay: reconcile restoring persistent slot {} ({}x{}@{}Hz)",
@@ -834,19 +880,107 @@ impl VirtualDisplayManager {
     pub(super) fn close_if_grace_expired(&self, id: &str, deadline: Instant) -> Result<()> {
         self.background(Some(id), |private| {
             let _op = self.inner.op_lock.lock().unwrap();
-            if self
+            let expired_kind = self
                 .inner
                 .state
                 .lock()
                 .unwrap()
                 .displays
                 .iter()
-                .any(|d| d.id == id && d.expires_at == Some(deadline))
-            {
-                self.close_by_id_if_present_locked_with_icons(id, None, private)?;
+                .find(|d| d.id == id && d.expires_at == Some(deadline))
+                .map(|d| d.kind);
+            match expired_kind {
+                Some(DisplayKind::Persistent) => {
+                    // Idle detach of a saved persistent virtual display: only detach if
+                    // still idle and a real physical monitor is active, keeping `vdisplays.txt`
+                    // intact so the next remote session restores it automatically.
+                    if crate::host::session_count() == 0 {
+                        let managed = self.list();
+                        let has_physical = crate::ccd::query_active_config()
+                            .map(|(paths, modes)| crate::privacy::physical_output_ready(&paths, &modes, &managed))
+                            .unwrap_or(false);
+                        if has_physical {
+                            self.detach_persistent_for_idle_locked(id, private)?;
+                        } else if let Some(d) = self.inner.state.lock().unwrap().displays.iter_mut().find(|d| d.id == id) {
+                            d.expires_at = None;
+                        }
+                    } else if let Some(d) = self.inner.state.lock().unwrap().displays.iter_mut().find(|d| d.id == id) {
+                        d.expires_at = None;
+                    }
+                }
+                Some(_) => {
+                    self.close_by_id_if_present_locked_with_icons(id, None, private)?;
+                }
+                None => {}
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// Detaches a live `Persistent` display from SudoVDA without erasing its saved slot
+    /// in `vdisplays.txt`, used when all remote sessions end and a physical monitor is active.
+    fn detach_persistent_for_idle_locked(&self, id: &str, private: bool) -> Result<()> {
+        let _ = crate::desktop::follow();
+        let item = {
+            let st = self.inner.state.lock().unwrap();
+            st.displays.iter().find(|d| d.id.eq_ignore_ascii_case(id)).cloned()
+        };
+        let Some(item) = item else {
+            return Ok(());
+        };
+        let icons = capture_icons_if_user_desktop();
+        let managed = self.list();
+        let guard = CloseLayout::prepare(&item, &managed, private)?;
+        if let Err(e) = sudo_remove_display(item.guid) {
+            if guard.as_ref().is_some_and(|g| g.detached) {
+                let target = RetainedOutput {
+                    key: TargetKey::from_parts(item.adapter_luid, item.target_id),
+                    managed: true,
+                };
+                let _ = repair_and_confirm(&[target]);
+            }
+            return Err(e.context("空闲收起虚拟屏失败 / Could not detach idle persistent display"));
+        }
+        if let Some(guard) = guard {
+            let key = TargetKey::from_parts(item.adapter_luid, item.target_id);
+            if guard.detached {
+                let _ = wait_path_removed_with_ping(
+                    Duration::from_millis(1500),
+                    || {
+                        let (all, _) = query_display_config_raw(QDC_ALL_PATHS)?;
+                        Ok(all.iter().any(|p| {
+                            path_key(p) == key
+                                && (p.targetInfo.targetAvailable.as_bool()
+                                    || p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+                        }))
+                    },
+                    || {
+                        let _ = sudo_ping();
+                    },
+                );
+            } else {
+                let _ = confirm_path_removed(&item);
+            }
+            if private == guard.private {
+                let _ = guard.finish();
+            }
+        } else {
+            let _ = confirm_path_removed(&item);
+        }
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.displays.retain(|d| d.id != item.id);
+            st.closing.retain(|c| c.0 != item.guid);
+        }
+        crate::desktop_icons::schedule_restore(icons);
+        self.notify();
+        log!(
+            "vdisplay: detached idle persistent slot {} ({}) {}; saved config kept for next remote session",
+            item.slot,
+            item.id,
+            item.device_name
+        );
         Ok(())
     }
 
@@ -948,6 +1082,23 @@ impl VirtualDisplayManager {
             removed.device_name
         );
         Ok(Some(removed))
+    }
+
+    /// Repositions an active managed virtual display relative to the host's primary
+    /// display (`DISPLAY_EDGE_RIGHT=0`, `LEFT=1`, `TOP=2`, `BOTTOM=3`).
+    pub fn position_display(&self, monitor_id: &str, edge: u8) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let dev_name = self
+            .list_live()
+            .into_iter()
+            .find(|d| d.id == monitor_id)
+            .map(|d| d.device_name)
+            .ok_or_else(|| {
+                anyhow!("未找到虚拟屏 {monitor_id} / Virtual display {monitor_id} not found")
+            })?;
+        position_display_relative_to_primary(&dev_name, edge)?;
+        self.notify();
+        Ok(())
     }
 
     /// Returns live temporary displays currently owned by `peer_id`.
@@ -1057,15 +1208,19 @@ impl VirtualDisplayManager {
         RestoreOutcome { snapshot, error }
     }
 
-    /// Cancels the 2-minute deletion grace timer for all temporary/auto displays owned by `peer_id`.
+    /// Cancels pending idle/grace timers for displays owned by `peer_id` and any
+    /// persistent displays awaiting idle detach.
     pub fn on_peer_connected(&self, peer_id: &str) {
         let mut changed = false;
         {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             for d in &mut st.displays {
-                if let DisplaySource::Remote { peer_id: owner, .. } = &d.source
-                    && owner == peer_id
+                let matches_peer = matches!(
+                    &d.source,
+                    DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id
+                );
+                if (matches_peer || d.kind == DisplayKind::Persistent)
                     && d.expires_at.take().is_some()
                 {
                     changed = true;
@@ -1078,8 +1233,21 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
+    /// Starts the deletion grace timer (`TEMP_GRACE_DURATION`) for temporary/auto displays owned by `peer_id`.
     pub fn on_peer_disconnected(&self, peer_id: &str, protected: &[String]) {
+        self.on_peer_disconnected_with_grace(peer_id, protected, TEMP_GRACE_DURATION);
+    }
+
+    /// Starts an explicit deletion/detach grace timer for `peer_id`'s temporary/auto displays
+    /// (e.g. `Duration::ZERO` on clean viewer close so Screen 2 vanishes immediately), and
+    /// when no remote session remains active also schedules idle detach of persistent displays
+    /// if a physical monitor is present.
+    pub fn on_peer_disconnected_with_grace(
+        &self,
+        peer_id: &str,
+        protected: &[String],
+        grace: Duration,
+    ) {
         let mut changed = false;
         {
             let _op = self.inner.op_lock.lock().unwrap();
@@ -1087,15 +1255,17 @@ impl VirtualDisplayManager {
             if crate::host::peer_has_desktop(peer_id) {
                 return;
             }
-            let deadline = Instant::now() + TEMP_GRACE_DURATION;
+            let deadline = Instant::now() + grace;
+            let host_idle = crate::host::session_count() == 0;
             let mut st = self.inner.state.lock().unwrap();
             for d in &mut st.displays {
-                if d.kind != DisplayKind::Persistent
-                    && d.expires_at.is_none()
-                    && let DisplaySource::Remote { peer_id: owner, .. } = &d.source
-                    && owner == peer_id
-                    && !protected.iter().any(|id| id == &d.id)
-                {
+                if protected.iter().any(|id| id == &d.id) {
+                    continue;
+                }
+                let peer_ephemeral = d.kind != DisplayKind::Persistent
+                    && matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id);
+                let idle_persistent = host_idle && d.kind == DisplayKind::Persistent;
+                if (peer_ephemeral || idle_persistent) && d.expires_at.is_none() {
                     d.expires_at = Some(deadline);
                     changed = true;
                 }
@@ -1103,9 +1273,10 @@ impl VirtualDisplayManager {
         }
         if changed {
             log!(
-                "vdisplay: started {}s grace timer for peer {peer_id}",
-                TEMP_GRACE_DURATION.as_secs()
+                "vdisplay: scheduled {}s disconnect cleanup for peer {peer_id}",
+                grace.as_secs()
             );
+            self.inner.wake.notify_all();
             self.notify();
         }
     }

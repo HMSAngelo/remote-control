@@ -641,6 +641,8 @@ pub enum Msg {
     VirtualDisplayError { message: String },
     /// Viewer -> host: per-monitor Windows scale. Zero restores the physical screen baseline.
     SetMonitorDpi { monitor_id: String, dpi_percent: u16 },
+    /// Viewer -> host: reposition extended display `monitor_id` relative to the primary display (`DISPLAY_EDGE_*`).
+    SetDisplayEdge { monitor_id: String, edge: u8 },
     VdisplayMemory(VdisplayMemoryEvent),
     /// Host -> viewer: why there is no picture now, or what did not work
     /// (`HINT_*`); `HINT_NONE` when the picture is back.
@@ -714,6 +716,12 @@ pub const VDRIVER_NOT_INSTALLED: u8 = 0;
 pub const VDRIVER_INSTALLING: u8 = 1;
 pub const VDRIVER_INSTALLED: u8 = 2;
 pub const VDRIVER_FAILED: u8 = 3;
+
+/// Extended display edge relative to the host's primary monitor (`Msg::SetDisplayEdge`).
+pub const DISPLAY_EDGE_RIGHT: u8 = 0;
+pub const DISPLAY_EDGE_LEFT: u8 = 1;
+pub const DISPLAY_EDGE_TOP: u8 = 2;
+pub const DISPLAY_EDGE_BOTTOM: u8 = 3;
 
 pub const GDRIVER_NOT_INSTALLED: u8 = 0;
 pub const GDRIVER_INSTALLING: u8 = 1;
@@ -1058,6 +1066,7 @@ impl Msg {
             Msg::VirtualDisplayError { .. } => 81,
             Msg::VdisplayMemory(_) => 94,
             Msg::SetMonitorDpi { .. } => 95,
+            Msg::SetDisplayEdge { .. } => 97,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
@@ -1281,6 +1290,9 @@ impl Msg {
             }
             Msg::SetMonitorDpi { monitor_id, dpi_percent } => {
                 w.str(monitor_id).u16(*dpi_percent);
+            }
+            Msg::SetDisplayEdge { monitor_id, edge } => {
+                w.str(monitor_id).u8(*edge);
             }
             Msg::VirtualDisplayError { message } => {
                 w.long_str(message);
@@ -1543,6 +1555,7 @@ impl Msg {
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
+            97 => Msg::SetDisplayEdge { monitor_id: r.str()?, edge: r.u8()? },
             94 => Msg::VdisplayMemory(match r.u8()? {
                 0 => {
                     let count = r.u8()? as usize;
@@ -2011,5 +2024,14 @@ mod tests {
         v.push(9);
         assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
         assert!(FrameHeader::parse(&v[..4]).is_none());
+    }
+
+    #[test]
+    fn set_display_edge_round_trips() {
+        for edge in [DISPLAY_EDGE_RIGHT, DISPLAY_EDGE_LEFT, DISPLAY_EDGE_TOP, DISPLAY_EDGE_BOTTOM] {
+            let msg = Msg::SetDisplayEdge { monitor_id: "vdisp-tab-s8".into(), edge };
+            let frame = msg.encode();
+            assert_eq!(Msg::decode(&frame[4..]).unwrap(), msg);
+        }
     }
 }
