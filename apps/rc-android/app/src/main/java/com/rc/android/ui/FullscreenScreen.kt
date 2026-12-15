@@ -107,6 +107,7 @@ import com.rc.android.input.TouchpadTransform
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.input.VirtualGamepadLayoutStore
+import com.rc.android.input.WinKeyRemap
 import com.rc.android.input.gameMouseCursor
 import com.rc.android.model.ExtendedDisplayEdge
 import com.rc.android.model.GDRIVER_FAILED
@@ -157,6 +158,8 @@ fun FullscreenScreen(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetMoonlightShortcuts: (Boolean) -> Unit = {},
+    onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -1105,6 +1108,7 @@ fun FullscreenScreen(
                 panY = liveEffectivePanY(),
                 cornerRadius = 0.dp,
                 hideSystemPointer = true,
+                hdrActive = state.streamingHdr,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
@@ -1205,7 +1209,12 @@ fun FullscreenScreen(
 
         // Real-time floating Performance HUD overlay in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud) {
-            StatsHudBadge(liveStats, state.streamMeta, Modifier.align(Alignment.TopStart))
+            StatsHudBadge(
+                liveStats = liveStats,
+                streamMeta = state.streamMeta,
+                hdrActive = state.streamingHdr,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
         }
 
         // Virtual Gamepad overlay: sits ABOVE the remote video canvas so lockTouch / pureGamepadMode
@@ -1353,6 +1362,8 @@ fun FullscreenScreen(
                 onSetExtendedDisplayEdge = onSetExtendedDisplayEdge,
                 onSetTouchpadRotation = onSetTouchpadRotation,
                 onSetNaturalScroll = onSetNaturalScroll,
+                onSetMoonlightShortcuts = onSetMoonlightShortcuts,
+                onSetWinKeyRemap = onSetWinKeyRemap,
                 onOpenCreateVirtualDisplay = {
                     onMenuExpandedChange(false)
                     onOpenCreateVirtualDisplay()

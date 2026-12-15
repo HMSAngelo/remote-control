@@ -226,6 +226,10 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Windows { list } => {
                     window::set_remote_windows(list);
                 }
+                Msg::HdrState { host_hdr, streaming_hdr } => {
+                    log!("host HDR state: display_hdr={host_hdr}, streaming_hdr10={streaming_hdr}");
+                    crate::quality::set_hdr_state(host_hdr, streaming_hdr);
+                }
                 _ => {}
             }
         }

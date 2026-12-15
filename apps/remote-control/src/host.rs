@@ -117,6 +117,7 @@ impl HostArgs {
                 layers_hint: !self.no_hints,
                 scenario_hint: !self.no_hints,
                 yuv444: false,
+                hdr: false,
                 allow_untrusted_hevc: false,
             },
             hevc: self.codec == "auto",
@@ -928,6 +929,7 @@ async fn stream(
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
                     streaming.gamepad_dgram_supported = gamepad_dgram_supported;
+                    streaming.stream_ext_supported = true;
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1094,6 +1096,7 @@ async fn stream(
     let result = control_loop(
         recv,
         &sh,
+        &tx,
         &wtx,
         &sampled,
         clip.as_deref(),
@@ -1418,7 +1421,8 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::SetDisplayEdge { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
-        Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. }
+        | Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. } => true,
         _ => !read_only,
     }
 }
@@ -1431,6 +1435,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
 async fn control_loop(
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
+    tx: &Arc<VideoTx>,
     wtx: &mpsc::UnboundedSender<Msg>,
     sampled: &mpsc::UnboundedSender<(u64, Msg)>,
     clip: Option<&ClipSync>,
@@ -2135,6 +2140,22 @@ async fn control_loop(
                     *cur = q;
                     sh.quality_changed.store(true, Ordering::Release);
                 }
+            }
+            Msg::AdaptiveBitrate { mode } => {
+                sh.adaptive_mode.store(mode, Ordering::Release);
+                tx.set_adaptive_mode(rc_stream::rate::AdaptiveMode::from_wire(mode));
+            }
+            Msg::SetHdr { mode } => {
+                sh.viewer_hdr_ext.store(true, Ordering::Release);
+                let prev = sh.hdr_mode.swap(mode, Ordering::AcqRel);
+                if prev != mode {
+                    log!("viewer HDR mode: {mode}");
+                    sh.quality_changed.store(true, Ordering::Release);
+                }
+                let _ = wtx.send(Msg::HdrState {
+                    host_hdr: sh.host_hdr.load(Ordering::Acquire),
+                    streaming_hdr: sh.streaming_hdr.load(Ordering::Acquire),
+                });
             }
             Msg::SelectMonitor { index } => {
                 let _ = inj_tx.send(InjectCmd::CancelTouch);

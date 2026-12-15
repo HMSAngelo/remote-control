@@ -475,16 +475,31 @@ impl Callback for JniCallback {
         host_us: i64,
         data: &[u8],
     ) {
+        self.on_video_frame_hdr(token, codec, key, false, width, height, host_us, data);
+    }
+
+    fn on_video_frame_hdr(
+        &self,
+        token: u64,
+        codec: i32,
+        key: bool,
+        hdr: bool,
+        width: i32,
+        height: i32,
+        host_us: i64,
+        data: &[u8],
+    ) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(data) {
                 let _ = env.call_method(
                     obj,
                     "onVideoFrame",
-                    "(JIZIIJ[B)V",
+                    "(JIZZIIJ[B)V",
                     &[
                         JValue::Long(token as jlong),
                         JValue::Int(codec),
                         JValue::Bool(if key { 1 } else { 0 }),
+                        JValue::Bool(if hdr { 1 } else { 0 }),
                         JValue::Int(width),
                         JValue::Int(height),
                         JValue::Long(host_us),
@@ -492,6 +507,21 @@ impl Callback for JniCallback {
                     ],
                 );
             }
+        });
+    }
+
+    fn on_hdr_state(&self, token: u64, host_hdr: bool, streaming_hdr: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onHdrState",
+                "(JZZ)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if host_hdr { 1 } else { 0 }),
+                    JValue::Bool(if streaming_hdr { 1 } else { 0 }),
+                ],
+            );
         });
     }
 }
@@ -980,6 +1010,28 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetQualit
             yuv444 != 0,
             auto_fps != 0,
         );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAdaptiveBitrate(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    mode: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_adaptive_bitrate(mode.clamp(0, 3) as u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHdrMode(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    mode: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_hdr_mode(mode.clamp(0, 2) as u8);
     }
 }
 

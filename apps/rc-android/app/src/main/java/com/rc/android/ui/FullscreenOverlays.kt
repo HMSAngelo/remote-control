@@ -296,19 +296,25 @@ internal fun FullscreenTapRippleOverlay(
 internal fun StatsHudBadge(
     liveStats: State<LiveStats>,
     streamMeta: StreamMeta = StreamMeta(),
+    hdrActive: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val stats = liveStats.value
     val s = RcL10n.current
     val cfg = LocalConfiguration.current
     val isCompactPhone = cfg.screenWidthDp < 520
-    val codecShort = remember(streamMeta.encoder) {
+    val codecShort = remember(streamMeta.encoder, hdrActive) {
         val low = streamMeta.encoder.lowercase()
-        when {
+        val base = when {
             "4:4:4" in low || "444" in low -> "HEVC 4:4:4"
             "hevc" in low || "265" in low -> "HEVC"
             "264" in low -> "H.264"
             else -> ""
+        }
+        if (hdrActive) {
+            if (base.isNotEmpty()) "$base HDR10" else "HDR10"
+        } else {
+            base
         }
     }
     val routeText = when (stats.pathKind) {

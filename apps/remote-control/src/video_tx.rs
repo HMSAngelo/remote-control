@@ -16,8 +16,7 @@ use iroh::endpoint::Connection;
 use rc_stream::{
     fec::{FrameEncoder, parity_count},
     pacer,
-    rate::{RateConfig, RateController},
-    rate::PROBE_ABORT_MS,
+    rate::{AdaptiveMode, PROBE_ABORT_MS, RateConfig, RateController},
     wire::{
         self, Ack, GamepadDatagram, ProbeResult, Report, Resend, SHARD_HDR, ShardHeader, T_ACK,
         T_GAMEPAD, T_PROBE_RESULT, T_REPORT, T_RESEND, probe_datagram,
@@ -137,6 +136,9 @@ impl Sent {
 
 struct State {
     rc: RateController,
+    baseline_bps: f64,
+    hard_max_bps: f64,
+    adaptive_mode: AdaptiveMode,
     in_flight: HashMap<u32, (Instant, u64)>,
     frame: u32,
     sec: Second,
@@ -230,6 +232,8 @@ pub struct VideoTx {
 
 /// Lowest bitrate the rate controller goes down to (when the highest allows).
 const MIN_BPS: f64 = 1.5e6;
+/// Global hard ceiling for smart/adaptive bitrate boosting (200 Mbps).
+const HARD_MAX_BPS: f64 = 200e6;
 /// Least share of the rate's frame size a skipped frame is offered at: after
 /// a still screen `typical` is tiny, and the frames skipped when motion
 /// starts must still show that the link falls short.
@@ -250,6 +254,9 @@ impl VideoTx {
             floor,
             st: Mutex::new(State {
                 rc: RateController::new(RateConfig::new(MIN_BPS.min(max_bps), max_bps), now),
+                baseline_bps: max_bps,
+                hard_max_bps: HARD_MAX_BPS.max(max_bps),
+                adaptive_mode: AdaptiveMode::Balanced,
                 in_flight: HashMap::new(),
                 frame: 0,
                 sec: Second::default(),
@@ -298,16 +305,42 @@ impl VideoTx {
         self.ctrl_pending.store(true, Ordering::Release);
     }
 
-    /// The picture the capture loop streams from now on: its frame rate and
-    /// highest bitrate. Before the first frame the rate starts at the highest.
-    pub fn configure(&self, fps: u32, max_bps: f64) {
+    /// The picture the capture loop streams from now on: its frame rate,
+    /// baseline bitrate, and host hard cap. Smart bitrate starts at `baseline_bps`
+    /// and adapts within the active `AdaptiveMode`'s `[min, max]` range.
+    pub fn configure(&self, fps: u32, baseline_bps: f64, hard_max_bps: f64) {
         self.fps.store(fps.max(1), Ordering::Relaxed);
         let mut s = self.st.lock().unwrap();
-        if s.frame == 0 {
-            s.rc = RateController::new(RateConfig::new(MIN_BPS.min(max_bps), max_bps), Instant::now());
-        } else {
-            s.rc.set_max(max_bps);
+        let cap = hard_max_bps.clamp(MIN_BPS, HARD_MAX_BPS);
+        s.baseline_bps = baseline_bps.clamp(MIN_BPS.min(cap), cap);
+        s.hard_max_bps = cap;
+        let reset = s.frame == 0;
+        let (base, hard, mode) = (s.baseline_bps, s.hard_max_bps, s.adaptive_mode);
+        s.rc.configure_adaptive(base, MIN_BPS, hard, mode, reset);
+    }
+
+    /// Switches host-driven smart/adaptive bitrate mode live without restarting the encoder.
+    pub fn set_adaptive_mode(&self, mode: AdaptiveMode) {
+        let mut s = self.st.lock().unwrap();
+        if s.adaptive_mode == mode {
+            return;
         }
+        s.adaptive_mode = mode;
+        let (base, hard) = (s.baseline_bps, s.hard_max_bps);
+        s.rc.configure_adaptive(base, MIN_BPS, hard, mode, false);
+        let (lo, hi, _) = mode.bounds(base, MIN_BPS, hard);
+        crate::log!(
+            "smart bitrate: {mode:?} (baseline {:.1} Mbps, range {:.1}–{:.1} Mbps, now {:.1} Mbps)",
+            base / 1e6,
+            lo / 1e6,
+            hi / 1e6,
+            s.rc.bitrate() / 1e6,
+        );
+    }
+
+    /// Active smart/adaptive bitrate mode.
+    pub fn adaptive_mode(&self) -> AdaptiveMode {
+        self.st.lock().unwrap().adaptive_mode
     }
 
     /// True while some of the latest key frame still waits in our own
@@ -986,6 +1019,7 @@ mod tests {
             key: true,
             hevc: true,
             yuv444: false,
+            hdr: false,
             width: 1920,
             height: 1080,
             host_us: 4321,

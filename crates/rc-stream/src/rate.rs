@@ -44,6 +44,111 @@ use std::{
 
 use crate::wire::Report;
 
+/// Host-driven smart/adaptive bitrate mode.
+/// Starts at the chosen baseline bitrate and adapts dynamically within mode-specific
+/// `[min, max]` bounds based on loss, delivery shortfall, and standing queue delay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdaptiveMode {
+    /// Balanced default: adapts smoothly within `[30%..125%]` of baseline.
+    #[default]
+    Balanced,
+    /// Stability-first: lowers faster on jitter/loss, adapts within `[20%..100%]` of baseline.
+    Conservative,
+    /// Quality-first: holds a higher floor and boosts up to `[55%..150%]` of baseline.
+    Aggressive,
+    /// Fixed bitrate: locks bitrate to baseline (FEC still adapts dynamically to shard loss).
+    Off,
+}
+
+impl AdaptiveMode {
+    pub fn from_wire(v: u8) -> Self {
+        match v {
+            1 => Self::Conservative,
+            2 => Self::Aggressive,
+            3 => Self::Off,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Balanced => 0,
+            Self::Conservative => 1,
+            Self::Aggressive => 2,
+            Self::Off => 3,
+        }
+    }
+
+    /// Computes `(min_bps, max_bps, start_bps)` around `baseline_bps`, clamped within `[hard_min, hard_max]`.
+    pub fn bounds(self, baseline_bps: f64, hard_min: f64, hard_max: f64) -> (f64, f64, f64) {
+        let hi_cap = hard_max.max(1.0);
+        let lo_cap = hard_min.min(hi_cap);
+        let base = baseline_bps.clamp(lo_cap, hi_cap);
+        match self {
+            Self::Balanced => {
+                let min = (base * 0.30).max(lo_cap).min(base);
+                let max = (base * 1.25).min(hi_cap).max(base);
+                (min, max, base)
+            }
+            Self::Conservative => {
+                let min = (base * 0.20).max(lo_cap).min(base);
+                (min, base, base)
+            }
+            Self::Aggressive => {
+                let min = (base * 0.55).max(lo_cap).min(base);
+                let max = (base * 1.50).min(hi_cap).max(base);
+                (min, max, base)
+            }
+            Self::Off => (base, base, base),
+        }
+    }
+
+    fn headroom(self) -> f64 {
+        match self {
+            Self::Balanced => HEADROOM,
+            Self::Conservative => 0.80,
+            Self::Aggressive => 0.92,
+            Self::Off => 1.0,
+        }
+    }
+
+    fn growth(self) -> f64 {
+        match self {
+            Self::Balanced => GROWTH,
+            Self::Conservative => 1.025,
+            Self::Aggressive => 1.07,
+            Self::Off => 1.0,
+        }
+    }
+
+    fn standing_queue_ms(self) -> f64 {
+        match self {
+            Self::Balanced => STANDING_QUEUE_MS,
+            Self::Conservative => 60.0,
+            Self::Aggressive => 140.0,
+            Self::Off => f64::INFINITY,
+        }
+    }
+
+    fn cut_normal(self) -> f64 {
+        match self {
+            Self::Balanced => 0.85,
+            Self::Conservative => 0.78,
+            Self::Aggressive => 0.90,
+            Self::Off => 1.0,
+        }
+    }
+
+    fn cut_heavy(self) -> f64 {
+        match self {
+            Self::Balanced => 0.70,
+            Self::Conservative => 0.62,
+            Self::Aggressive => 0.78,
+            Self::Off => 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RateConfig {
     pub min_bps: f64,
@@ -143,6 +248,7 @@ const RUN_QUEUE_MS: f64 = 50.0;
 
 pub struct RateController {
     cfg: RateConfig,
+    mode: AdaptiveMode,
     rate: f64,
     /// When the first frame was acked on this path.
     first_ack: Option<Instant>,
@@ -206,6 +312,7 @@ impl RateController {
         let rate = cfg.start_bps.clamp(cfg.min_bps, cfg.max_bps);
         RateController {
             cfg,
+            mode: AdaptiveMode::Balanced,
             rate,
             first_ack: None,
             last_update: now,
@@ -301,6 +408,43 @@ impl RateController {
         self.lan_fast = lan;
     }
 
+    /// Current smart/adaptive bitrate mode.
+    pub fn adaptive_mode(&self) -> AdaptiveMode {
+        self.mode
+    }
+
+    /// Reconfigures smart/adaptive bitrate around `baseline_bps` under `mode`,
+    /// bounded by `[hard_min, hard_max]`. Starts at `baseline_bps` when first
+    /// configured or switching to fixed mode; otherwise smoothly adapts inside the new bounds.
+    pub fn configure_adaptive(&mut self, baseline_bps: f64, hard_min: f64, hard_max: f64, mode: AdaptiveMode, reset_to_baseline: bool) {
+        let (min_bps, max_bps, start_bps) = mode.bounds(baseline_bps, hard_min, hard_max);
+        let prev_max = self.cfg.max_bps;
+        let prev_mode = self.mode;
+        self.mode = mode;
+        self.cfg.min_bps = min_bps;
+        self.cfg.max_bps = max_bps;
+        self.cfg.start_bps = start_bps;
+        if mode == AdaptiveMode::Off {
+            self.probing = None;
+            self.rate = start_bps;
+            return;
+        }
+        if max_bps > prev_max && self.link_capped {
+            self.shown = self.link.unwrap_or(0.0).max(self.shown);
+            self.link = None;
+            self.link_capped = false;
+            self.next_probe = None;
+        }
+        if reset_to_baseline || prev_mode == AdaptiveMode::Off {
+            self.rate = start_bps.clamp(min_bps, max_bps);
+        } else if max_bps > prev_max {
+            let hr = mode.headroom();
+            self.rate = self.link.map_or(start_bps, |l| max_bps.min(hr * l).max(self.rate)).clamp(min_bps, max_bps);
+        } else {
+            self.rate = self.rate.clamp(min_bps, max_bps);
+        }
+    }
+
     /// A new highest rate (the viewer chose another picture). A higher one is
     /// tried at once, as at the start of a session (a slow link cuts it within
     /// a second), but only up to `HEADROOM` times what the link carries; a
@@ -313,8 +457,9 @@ impl RateController {
             self.link_capped = false;
             self.next_probe = None;
         }
+        let hr = self.mode.headroom();
         self.rate = if max > self.cfg.max_bps {
-            self.link.map_or(max, |l| max.min(HEADROOM * l).max(self.rate))
+            self.link.map_or(max, |l| max.min(hr * l).max(self.rate))
         } else {
             self.rate.min(max)
         };
@@ -339,13 +484,21 @@ impl RateController {
 
     /// The highest rate the link allows now.
     fn top(&self) -> f64 {
-        self.link.map_or(self.cfg.max_bps, |l| self.cfg.max_bps.min(HEADROOM * l))
+        if self.mode == AdaptiveMode::Off {
+            return self.cfg.max_bps;
+        }
+        let hr = self.mode.headroom();
+        self.link.map_or(self.cfg.max_bps, |l| self.cfg.max_bps.min(hr * l))
     }
 
     /// Call after `update`. A probe to send now, if one is due: the link is
     /// not known yet, or the rate is held at `HEADROOM` times it under the
     /// highest. Frames must not be queueing: a full link needs no probe.
     pub fn probe(&mut self, now: Instant) -> Option<Probe> {
+        if self.mode == AdaptiveMode::Off {
+            self.probing = None;
+            return None;
+        }
         if let Some((_, _, at)) = self.probing {
             let base = self.minima.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
             let wait = PROBE_TIMEOUT.max(Duration::from_secs_f64(if base.is_finite() { 3.0 * base / 1000.0 } else { 0.0 }));
@@ -355,7 +508,7 @@ impl RateController {
             self.probing = None;
             self.next_probe = Some(now + PROBE_EVERY);
         }
-        let ceiling = self.cfg.max_bps / HEADROOM;
+        let ceiling = self.cfg.max_bps / self.mode.headroom();
         let retry = self.before_drop.filter(|&(p, at)| now.duration_since(at) < BASE_WINDOW && self.link.is_some_and(|l| p > l));
         let wanted = match self.link {
             Some(l) => l < ceiling && (retry.is_some() || self.rate >= 0.98 * self.top()),
@@ -404,8 +557,9 @@ impl RateController {
         // and a frame still in the pacer at the end counts as sent but lands
         // after the viewer's window, which read 12.5 got through and cut the
         // rate to 11 Mbps for 13 s (PETERBOOK, 2026-12-01).
+        let hr = self.mode.headroom();
         let full = got >= PROBE_FULL * sent.min(bps);
-        let capped = bps >= 0.999 * self.cfg.max_bps / HEADROOM;
+        let capped = bps >= 0.999 * self.cfg.max_bps / hr;
         let before = self.link;
         match self.link {
             // One probe reads a bursty link low as easily as high (a phone
@@ -445,13 +599,13 @@ impl RateController {
         // A retry that got more through than frames read: the drop was a
         // hiccup, and the rate cut for it goes back at once.
         if retried && before.is_some_and(|l| got > l) {
-            self.rate = self.rate.max(HEADROOM * got);
+            self.rate = self.rate.max(hr * got);
         }
         // Everything got through: the link carries that much, and the rate
         // need not climb to it at `GROWTH` (after a slow relay gave way to a
         // direct path, 4% per update took about 6 s from 2 to 20 Mbps).
         if full && !queueing && !own_limited {
-            self.rate = self.rate.max(0.8 * HEADROOM * got);
+            self.rate = self.rate.max(0.8 * hr * got);
         }
         self.rate = self.rate.min(self.top()).max(self.cfg.min_bps);
     }
@@ -573,7 +727,13 @@ impl RateController {
         // the transport's window holds a queue in the link, out of the
         // sender's sight, and what got through is what the link carries.
         // Delay with everything delivered is WiFi, not the link (above).
-        let standing = judged && !stalled && self.queue_ms >= STANDING_QUEUE_MS && all.0 < KEEPING_UP * all.2;
+        if self.mode == AdaptiveMode::Off {
+            self.rate = self.cfg.max_bps;
+            self.failed = 0;
+            self.backlog = false;
+            return self.rate;
+        }
+        let standing = judged && !stalled && self.queue_ms >= self.mode.standing_queue_ms() && all.0 < KEEPING_UP * all.2;
         if standing {
             self.lower_link(now, all.0);
         }
@@ -590,7 +750,7 @@ impl RateController {
                     let fit = chosen * FIT * mean / demand;
                     (fit < self.rate).then_some(fit)
                 } else {
-                    Some(self.rate * if overloaded || failing { 0.7 } else { 0.85 })
+                    Some(self.rate * if overloaded || failing { self.mode.cut_heavy() } else { self.mode.cut_normal() })
                 };
                 if let Some(to) = to {
                     self.rate = to.max(self.rate * MAX_CUT);
@@ -599,7 +759,7 @@ impl RateController {
             }
             self.hold_until = now + HOLD_AFTER_CUT;
         } else if now >= self.hold_until && !limited && !stalled && backlogged == 0 {
-            self.rate *= GROWTH;
+            self.rate *= self.mode.growth();
         }
         self.rate = self.rate.min(self.top()).max(self.cfg.min_bps);
         self.failed = 0;
@@ -1525,5 +1685,34 @@ mod tests {
         assert!(c.bitrate() >= 59.0 * MBPS, "got {:.2} Mbps", c.bitrate() / MBPS);
         let next = c.probe(t).expect("immediate LAN probe after uncap");
         assert!(next.bps >= LAN_FIRST_PROBE, "got {:.2} Mbps", next.bps / MBPS);
+    }
+
+    #[test]
+    fn adaptive_modes_compute_expected_bounds_and_fixed_locks_bitrate() {
+        let baseline = 40.0 * MBPS;
+        assert_eq!(AdaptiveMode::Balanced.bounds(baseline, 1.5 * MBPS, 200.0 * MBPS), (12.0 * MBPS, 50.0 * MBPS, baseline));
+        assert_eq!(AdaptiveMode::Conservative.bounds(baseline, 1.5 * MBPS, 200.0 * MBPS), (8.0 * MBPS, 40.0 * MBPS, baseline));
+        assert_eq!(AdaptiveMode::Aggressive.bounds(baseline, 1.5 * MBPS, 200.0 * MBPS), (22.0 * MBPS, 60.0 * MBPS, baseline));
+        assert_eq!(AdaptiveMode::Off.bounds(baseline, 1.5 * MBPS, 200.0 * MBPS), (baseline, baseline, baseline));
+
+        let mut t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 200.0 * MBPS), t);
+        c.configure_adaptive(baseline, 1.5 * MBPS, 200.0 * MBPS, AdaptiveMode::Off, true);
+        assert_eq!(c.bitrate(), baseline);
+        // Under heavy congestion, Off holds fixed bitrate while still adapting FEC on loss.
+        run(&mut c, &mut t, 30, 5.0, 10.0 * MBPS);
+        assert_eq!(c.bitrate(), baseline);
+        assert!(c.probe(t).is_none());
+
+        // Aggressive mode boosts above baseline up to 1.5x when link has plenty of headroom.
+        c.configure_adaptive(baseline, 1.5 * MBPS, 200.0 * MBPS, AdaptiveMode::Aggressive, true);
+        assert_eq!(c.bitrate(), baseline);
+        run(&mut c, &mut t, 80, 5.0, 150.0 * MBPS);
+        assert!((c.bitrate() - 60.0 * MBPS).abs() < 1.0 * MBPS, "aggressive rate: {:.1} Mbps", c.bitrate() / MBPS);
+
+        // Conservative mode drops lower under congestion than Aggressive's higher floor.
+        c.configure_adaptive(baseline, 1.5 * MBPS, 200.0 * MBPS, AdaptiveMode::Conservative, true);
+        run(&mut c, &mut t, 60, 5.0, 10.0 * MBPS);
+        assert!(c.bitrate() <= 12.0 * MBPS, "conservative rate: {:.1} Mbps", c.bitrate() / MBPS);
     }
 }

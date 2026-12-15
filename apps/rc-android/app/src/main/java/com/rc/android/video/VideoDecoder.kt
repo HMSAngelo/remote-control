@@ -126,6 +126,7 @@ class VideoDecoder(
     private var activeLayer: Int = -1
     private val layerSurfaces = HashMap<Int, Surface>(2)
     private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC
+    private var configuredHdr: Boolean = false
     @Volatile private var configuredWidth: Int = 0
     @Volatile private var configuredHeight: Int = 0
     private var adaptiveEnabled: Boolean = false
@@ -157,6 +158,7 @@ class VideoDecoder(
     private var pendingStreamSwitch: Boolean = false
     private var lastKeySubmittedMs: Long = 0L
     private var lastKeyCodec: Int = -1
+    private var lastKeyHdr: Boolean = false
     private var lastKeyW: Int = 0
     private var lastKeyH: Int = 0
     private var lastKeyData: ByteArray? = null
@@ -267,7 +269,7 @@ class VideoDecoder(
         // for the host's next live IDR.
         val cachedKey = lastKeyData
         if (cachedKey != null && lastKeyCodec >= 0 && lastKeyW > 0 && lastKeyH > 0) {
-            primeSurfaceWithCachedKeyLocked(surface, lastKeyCodec, lastKeyW, lastKeyH, cachedKey)
+            primeSurfaceWithCachedKeyLocked(surface, lastKeyCodec, lastKeyHdr, lastKeyW, lastKeyH, cachedKey)
         }
         waitForKeyframe()
     }
@@ -275,11 +277,12 @@ class VideoDecoder(
     private fun primeSurfaceWithCachedKeyLocked(
         surface: Surface,
         codecType: Int,
+        hdr: Boolean,
         width: Int,
         height: Int,
         data: ByteArray,
     ) {
-        if (!createCodecLocked(codecType, width, height, surface, maxOf(minInputSizeBytes, data.size))) {
+        if (!createCodecLocked(codecType, hdr, width, height, surface, maxOf(minInputSizeBytes, data.size))) {
             return
         }
         val c = codec ?: return
@@ -366,13 +369,22 @@ class VideoDecoder(
             pendingStreamSwitch = false
             lastKeySubmittedMs = 0L
             lastKeyCodec = -1
+            lastKeyHdr = false
             lastKeyW = 0
             lastKeyH = 0
             lastKeyData = null
         }
     }
 
-    fun submitFrame(token: Long, codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
+    fun submitFrame(
+        token: Long,
+        codecType: Int,
+        key: Boolean,
+        hdr: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+    ) {
         if (!key && queuedFrames.get() >= MAX_QUEUED_FRAMES) {
             // Every dropped P frame breaks the chain, also one right after a recovery key
             // frame; a repeat call while already waiting does nothing.
@@ -385,7 +397,7 @@ class VideoDecoder(
         val submitted = runCatching {
             executor.execute {
                 try {
-                    if (token == sessionGen.get()) submitFrameLocked(codecType, key, width, height, data)
+                    if (token == sessionGen.get()) submitFrameLocked(codecType, key, hdr, width, height, data)
                 } finally {
                     queuedFrames.decrementAndGet()
                 }
@@ -396,9 +408,17 @@ class VideoDecoder(
         }
     }
 
-    private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
+    private fun submitFrameLocked(
+        codecType: Int,
+        key: Boolean,
+        hdr: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+    ) {
         if (key && data.isNotEmpty()) {
             lastKeyCodec = codecType
+            lastKeyHdr = hdr
             lastKeyW = width
             lastKeyH = height
             lastKeyData = data
@@ -407,13 +427,16 @@ class VideoDecoder(
         if (surface == null || !surface.isValid) return
 
         val sizeChanged = configuredWidth != width || configuredHeight != height
+        val hdrChanged = configuredHdr != hdr
         val canAdaptInPlace = codec != null &&
             configuredCodec == codecType &&
+            !hdrChanged &&
             adaptiveEnabled &&
             width <= maxConfiguredWidth &&
             height <= maxConfiguredHeight
         val needReconfig = codec == null ||
             configuredCodec != codecType ||
+            hdrChanged ||
             (sizeChanged && !canAdaptInPlace)
 
         if (needReconfig) {
@@ -421,7 +444,7 @@ class VideoDecoder(
                 waitForKeyframe()
                 return
             }
-            if (!createCodecLocked(codecType, width, height, surface)) {
+            if (!createCodecLocked(codecType, hdr, width, height, surface)) {
                 waitForKeyframe()
                 return
             }
@@ -453,7 +476,7 @@ class VideoDecoder(
                 Log.w(TAG, "Input buffer (${inBuf.capacity()}) smaller than frame (${data.size}); recreating decoder")
                 c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                 minInputSizeBytes = maxOf(minInputSizeBytes, data.size * 2)
-                if (key && createCodecLocked(codecType, width, height, surface, minInputSizeBytes)) {
+                if (key && createCodecLocked(codecType, hdr, width, height, surface, minInputSizeBytes)) {
                     val c2 = codec ?: return
                     val inIdx2 = c2.dequeueInputBuffer(8_000L)
                     if (inIdx2 >= 0) {
@@ -515,6 +538,7 @@ class VideoDecoder(
 
     private fun createCodecLocked(
         codecType: Int,
+        hdr: Boolean,
         width: Int,
         height: Int,
         surface: Surface,
@@ -526,6 +550,18 @@ class VideoDecoder(
         val h = height.coerceAtLeast(64)
         val targetInputBytes = maxOf(requiredInputBytes, (w * h) / 2, 1_572_864)
         var lastError: String? = null
+
+        fun applyColorMetadata(fmt: MediaFormat) {
+            if (hdr) {
+                fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+            } else {
+                fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+        }
 
         // Tier 1: Default hardware decoder with feature-checked low-latency + size-checked adaptive playback
         if (minDecoderTier <= 0) {
@@ -550,9 +586,20 @@ class VideoDecoder(
                         runCatching { setInteger("vendor.qti-ext-dec-picture-order.enable", 1) }
                     }
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, targetInputBytes)
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    if (hdr && codecType == 1) {
+                        val supportsMain10 = caps?.profileLevels?.any {
+                            it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                        } == true
+                        if (supportsMain10) {
+                            runCatching {
+                                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                            }
+                        }
+                    }
+                    applyColorMetadata(this)
                 }
                 val adaptive = caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback) == true
                 var maxW = w
@@ -588,13 +635,13 @@ class VideoDecoder(
                         format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxH)
                     }
                 }
-                if (tryConfigureAndStart(mc, format, surface, codecType, w, h, usedAdaptive, maxW, maxH, tier = 0)) {
-                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} (adaptive=$usedAdaptive max=${maxW}x${maxH})")
+                if (tryConfigureAndStart(mc, format, surface, codecType, hdr, w, h, usedAdaptive, maxW, maxH, tier = 0)) {
+                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} hdr=$hdr (adaptive=$usedAdaptive max=${maxW}x${maxH})")
                     return true
                 }
             } catch (e: Throwable) {
                 lastError = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "Tier-1 configure failed for $mime ${w}x${h}: $lastError")
+                Log.w(TAG, "Tier-1 configure failed for $mime ${w}x${h} hdr=$hdr: $lastError")
             }
         }
 
@@ -602,14 +649,16 @@ class VideoDecoder(
         if (minDecoderTier <= 1) {
             try {
                 val mc = MediaCodec.createDecoderByType(mime)
-                val bare = MediaFormat.createVideoFormat(mime, w, h)
-                if (tryConfigureAndStart(mc, bare, surface, codecType, w, h, false, w, h, tier = 1)) {
-                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} in bare compatibility mode")
+                val bare = MediaFormat.createVideoFormat(mime, w, h).apply {
+                    if (hdr) applyColorMetadata(this)
+                }
+                if (tryConfigureAndStart(mc, bare, surface, codecType, hdr, w, h, false, w, h, tier = 1)) {
+                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} hdr=$hdr in bare compatibility mode")
                     return true
                 }
             } catch (e: Throwable) {
                 lastError = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "Tier-2 bare configure failed for $mime ${w}x${h}: $lastError")
+                Log.w(TAG, "Tier-2 bare configure failed for $mime ${w}x${h} hdr=$hdr: $lastError")
             }
         }
 
@@ -635,9 +684,11 @@ class VideoDecoder(
         for (info in candidates) {
             try {
                 val mc = MediaCodec.createByCodecName(info.name)
-                val bare = MediaFormat.createVideoFormat(mime, w, h)
-                if (tryConfigureAndStart(mc, bare, surface, codecType, w, h, false, w, h, tier = 2)) {
-                    Log.i(TAG, "Configured fallback decoder ${info.name} for $mime ${w}x${h}")
+                val bare = MediaFormat.createVideoFormat(mime, w, h).apply {
+                    if (hdr) applyColorMetadata(this)
+                }
+                if (tryConfigureAndStart(mc, bare, surface, codecType, hdr, w, h, false, w, h, tier = 2)) {
+                    Log.i(TAG, "Configured fallback decoder ${info.name} for $mime ${w}x${h} hdr=$hdr")
                     return true
                 }
             } catch (e: Throwable) {
@@ -646,11 +697,11 @@ class VideoDecoder(
             }
         }
 
-        Log.e(TAG, "All decoders failed for $mime ${w}x${h}: $lastError")
+        Log.e(TAG, "All decoders failed for $mime ${w}x${h} hdr=$hdr: $lastError")
         val now = SystemClock.uptimeMillis()
         if (now - lastErrorReportedMs > 4_000L) {
             lastErrorReportedMs = now
-            onDecodeError(decoderToken, "视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"} ${w}x${h}）：${lastError ?: "不支持"}")
+            onDecodeError(decoderToken, "视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"}${if (hdr) " HDR10" else ""} ${w}x${h}）：${lastError ?: "不支持"}")
         }
         releaseCodecLocked()
         return false
@@ -661,6 +712,7 @@ class VideoDecoder(
         format: MediaFormat,
         surface: Surface,
         codecType: Int,
+        hdr: Boolean,
         w: Int,
         h: Int,
         adaptive: Boolean,
@@ -674,6 +726,7 @@ class VideoDecoder(
             mc.start()
             codec = mc
             configuredCodec = codecType
+            configuredHdr = hdr
             configuredWidth = w
             configuredHeight = h
             adaptiveEnabled = adaptive
@@ -880,6 +933,7 @@ class VideoDecoder(
         val c = codec
         codec = null
         configuredCodec = -1
+        configuredHdr = false
         configuredWidth = 0
         configuredHeight = 0
         adaptiveEnabled = false

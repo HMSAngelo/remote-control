@@ -91,6 +91,24 @@ pub trait Callback: Send + Sync + 'static {
         host_us: i64,
         data: &[u8],
     );
+    /// HDR-aware video frame hook; defaults to forwarding to [`Self::on_video_frame`].
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_frame_hdr(
+        &self,
+        session_token: u64,
+        codec: i32,
+        key: bool,
+        hdr: bool,
+        width: i32,
+        height: i32,
+        host_us: i64,
+        data: &[u8],
+    ) {
+        let _ = hdr;
+        self.on_video_frame(session_token, codec, key, width, height, host_us, data);
+    }
+    /// Host display HDR availability and whether the stream is actively 10-bit HDR10.
+    fn on_hdr_state(&self, _session_token: u64, _host_hdr: bool, _streaming_hdr: bool) {}
 }
 
 pub struct VdisplayHook {
@@ -173,6 +191,8 @@ struct SessionViewState {
     quality: Quality,
     focus_window: Option<u64>,
     watch_windows: u8,
+    adaptive_mode: u8,
+    hdr_mode: u8,
 }
 
 /// The computer's direct addresses, the own relays and the computer's relays,
@@ -274,6 +294,8 @@ impl ActiveSession {
             },
             focus_window: None,
             watch_windows: watch_windows.min(WIN_WATCH_FULL),
+            adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
+            hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
@@ -395,6 +417,12 @@ impl ActiveSession {
                 }
                 Msg::WatchWindows { mode } => {
                     st.watch_windows = *mode;
+                }
+                Msg::AdaptiveBitrate { mode } => {
+                    st.adaptive_mode = *mode;
+                }
+                Msg::SetHdr { mode } => {
+                    st.hdr_mode = *mode;
                 }
                 _ => {}
             }
@@ -1279,10 +1307,11 @@ async fn run_session(
                     break;
                 }
                 let codec = if d.header.hevc { 1 } else { 0 };
-                cb_frame.on_video_frame(
+                cb_frame.on_video_frame_hdr(
                     token,
                     codec,
                     d.header.key,
+                    d.header.hdr,
                     d.header.width as i32,
                     d.header.height as i32,
                     d.header.host_us as i64,
@@ -1327,6 +1356,7 @@ async fn run_session(
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut touch_supported = false;
+    let mut stream_ext_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1382,6 +1412,7 @@ async fn run_session(
         let mut fresh = None;
         match ev {
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
+            LoopEvent::Outbound(Some(Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. })) if !stream_ext_supported => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1450,6 +1481,8 @@ async fn run_session(
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
                 cb.on_touch_capability(token, false);
+                cb.on_hdr_state(token, false, false);
+                stream_ext_supported = false;
                 gamepad_dgram_supported.store(false, Ordering::Release);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
@@ -1556,6 +1589,12 @@ async fn run_session(
                 Msg::Info { width, height, encoder, streaming: s } => {
                     touch_supported = s.multi_touch_supported;
                     gamepad_dgram_supported.store(s.gamepad_dgram_supported, Ordering::Release);
+                    if s.stream_ext_supported && !stream_ext_supported {
+                        stream_ext_supported = true;
+                        let vs = peer.view_state.lock().unwrap().clone();
+                        let _ = tasks.out_tx.send(Msg::AdaptiveBitrate { mode: vs.adaptive_mode });
+                        let _ = tasks.out_tx.send(Msg::SetHdr { mode: vs.hdr_mode });
+                    }
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
@@ -1728,6 +1767,9 @@ async fn run_session(
                 Msg::PrivacyScreenState { on, error, allowed } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
+                Msg::HdrState { host_hdr, streaming_hdr } => {
+                    cb.on_hdr_state(token, host_hdr, streaming_hdr);
+                }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
                 }
@@ -1827,6 +1869,8 @@ async fn run_session(
         // ask its user first).
         connected_notified = false;
         touch_supported = false;
+        stream_ext_supported = false;
+        cb.on_hdr_state(token, false, false);
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -1892,7 +1936,7 @@ fn flush_takeover_ctrl(
                 pending_select_monitor = Some(index);
             }
             Msg::RequestKeyframe => resync_keyframe = true,
-            Msg::Throttle { .. } => {}
+            Msg::Throttle { .. } | Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. } => {}
             other => {
                 let _ = out_tx.send(other);
             }
@@ -2048,7 +2092,7 @@ mod tests {
     fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
         let q = FrameQueue::new();
         let picture = |frame, key| Delivered {
-            header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
+            header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, hdr: false, width: 64, height: 48, host_us: 0 },
             data: bytes::Bytes::new(),
             complete_at: Instant::now(),
             frame,
@@ -2109,6 +2153,8 @@ mod tests {
                 quality,
                 focus_window: None,
                 watch_windows: WIN_WATCH_FULL,
+                adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
+                hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
             })),
             lobby,
             vdisplay: VdisplayHook {
@@ -2378,6 +2424,8 @@ mod tests {
                 quality: quality.clone(),
                 focus_window: Some(42),
                 watch_windows: 1,
+                adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
+                hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
             })),
             lobby,
             vdisplay: VdisplayHook {

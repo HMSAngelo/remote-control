@@ -23,10 +23,15 @@ use windows::{
         Graphics::{
             Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D},
             Dxgi::{
-                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+                Common::{
+                    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                },
                 DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGIOutput1, IDXGIOutput6,
+                IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
             },
         },
         System::Threading::WaitForSingleObjectEx,
@@ -49,6 +54,10 @@ pub struct Presenter {
     wait_acquired: bool,
     cur_latency: u32,
     size: (u32, u32),
+    hdr_swapchain: bool,
+    sdr_white_nits: f32,
+    last_hdr_probe: std::time::Instant,
+    display_hdr_capable: bool,
     scale_mode: crate::quality::ScaleMode,
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
@@ -118,6 +127,7 @@ impl Presenter {
                 }
                 None
             };
+            let (display_hdr_capable, sdr_white_nits) = probe_swap_hdr(&swap);
             Ok(Presenter {
                 hwnd,
                 swap,
@@ -125,6 +135,10 @@ impl Presenter {
                 wait_acquired: false,
                 cur_latency: 1,
                 size,
+                hdr_swapchain: false,
+                sdr_white_nits,
+                last_hdr_probe: std::time::Instant::now(),
+                display_hdr_capable,
                 scale_mode: crate::quality::scale_mode(),
                 shader,
                 rtv: None,
@@ -174,8 +188,11 @@ impl Presenter {
     }
 
     /// Draws `pic` (showing the top-left `stream` pixels of it) letterboxed into the window.
+    /// When `frame_hdr` is true and the viewer display supports HDR10, dynamically switches the
+    /// flip-model swapchain to `R10G10B10A2_UNORM` + `G2084_NONE_P2020`; on SDR displays,
+    /// renders via PQ -> BT.709 tone mapping into `B8G8R8A8_UNORM`.
     /// Returns `Ok(None)` when skipped (window minimized, zero-sized, or wait timed out).
-    pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32)) -> Result<Option<()>> {
+    pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), frame_hdr: bool) -> Result<Option<()>> {
         unsafe {
             if is_minimized(self.hwnd) {
                 return Ok(None);
@@ -185,18 +202,63 @@ impl Presenter {
                 return Ok(None);
             }
             let now = (raw.0 as u32, raw.1 as u32);
-            if now != self.size {
+            if self.last_hdr_probe.elapsed() >= std::time::Duration::from_secs(2) {
+                let (hdr_cap, white) = probe_swap_hdr(&self.swap);
+                self.display_hdr_capable = hdr_cap;
+                self.sdr_white_nits = white;
+                self.last_hdr_probe = std::time::Instant::now();
+            }
+            let want_hdr_swap = frame_hdr && self.display_hdr_capable && self.shader.is_some();
+            if now != self.size || want_hdr_swap != self.hdr_swapchain {
                 self.vp = None;
                 self.rtv = None;
-                self.swap
-                    .ResizeBuffers(
-                        0,
-                        now.0,
-                        now.1,
-                        DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-                    )
-                    .context("ResizeBuffers")?;
+                let fmt = if want_hdr_swap != self.hdr_swapchain {
+                    if want_hdr_swap { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM }
+                } else {
+                    DXGI_FORMAT_UNKNOWN
+                };
+                if let Err(e) = self.swap.ResizeBuffers(
+                    0,
+                    now.0,
+                    now.1,
+                    fmt,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                ) {
+                    if want_hdr_swap && !self.hdr_swapchain {
+                        crate::log!("HDR10 swapchain unsupported ({e:#}); tone mapping to SDR");
+                        self.display_hdr_capable = false;
+                        if now != self.size {
+                            self.swap
+                                .ResizeBuffers(
+                                    0,
+                                    now.0,
+                                    now.1,
+                                    DXGI_FORMAT_UNKNOWN,
+                                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                                )
+                                .context("ResizeBuffers")?;
+                        }
+                    } else {
+                        return Err(e).context("ResizeBuffers");
+                    }
+                } else if want_hdr_swap != self.hdr_swapchain {
+                    if let Ok(sc3) = self.swap.cast::<IDXGISwapChain3>() {
+                        let cs = if want_hdr_swap {
+                            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                        } else {
+                            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                        };
+                        if let Err(e) = sc3.SetColorSpace1(cs) {
+                            crate::log!("SetColorSpace1({cs:?}) failed: {e:#}");
+                        } else {
+                            self.hdr_swapchain = want_hdr_swap;
+                            crate::log!(
+                                "viewer swapchain switched to {}",
+                                if want_hdr_swap { "HDR10 (10-bit PQ BT.2020)" } else { "SDR (8-bit sRGB)" }
+                            );
+                        }
+                    }
+                }
                 self.size = now;
             }
             if !self.wait_ready(100) {
@@ -241,7 +303,7 @@ impl Presenter {
                 self.rtv = v;
             }
             let rtv = self.rtv.as_ref().context("no render target")?;
-            shader.draw_target(gpu, pic, stream, rtv, dest, self.size)?;
+            shader.draw_target_hdr(gpu, pic, stream, rtv, dest, self.size, self.hdr_swapchain)?;
             if let Some(cur) = crate::window::host_cursor_overlay() {
                 let (tw, th) = crate::window::viewer_cursor_target_size(
                     cur.disp_w,
@@ -260,7 +322,7 @@ impl Presenter {
                     right: dest.right.min(self.size.0 as i32),
                     bottom: dest.bottom.min(self.size.1 as i32),
                 };
-                shader.draw_cursor(
+                shader.draw_cursor_hdr(
                     gpu,
                     rtv,
                     cur.shape_id,
@@ -272,6 +334,8 @@ impl Presenter {
                     tw as f32,
                     th as f32,
                     clip_dest,
+                    self.hdr_swapchain,
+                    self.sdr_white_nits,
                 )?;
             }
             Ok(())
@@ -306,5 +370,34 @@ impl Drop for Presenter {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+/// Checks whether the DXGI output currently containing `swap` is running in Windows HDR10 mode
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) and returns `(hdr_capable, sdr_white_nits)`.
+fn probe_swap_hdr(swap: &IDXGISwapChain1) -> (bool, f32) {
+    unsafe {
+        let Ok(output) = swap.GetContainingOutput() else {
+            return (false, 200.0);
+        };
+        let Ok(out6) = output.cast::<IDXGIOutput6>() else {
+            return (false, 200.0);
+        };
+        let Ok(desc) = out6.GetDesc1() else {
+            return (false, 200.0);
+        };
+        if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            return (false, 200.0);
+        }
+        let white_nits = output
+            .cast::<IDXGIOutput1>()
+            .ok()
+            .and_then(|o1| {
+                let name = crate::capture::device_name(&o1).ok()?;
+                let info = crate::hdr::query_display_hdr(&name, &o1);
+                Some((info.sdr_white_scale * 80.0).clamp(80.0, 500.0))
+            })
+            .unwrap_or(200.0);
+        (true, white_nits)
     }
 }

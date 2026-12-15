@@ -35,8 +35,9 @@ use windows::{
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::Common::{
-                DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
-                DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+                DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UNORM,
+                DXGI_FORMAT_R16G16_UNORM, DXGI_SAMPLE_DESC,
             },
         },
     },
@@ -45,7 +46,8 @@ use windows::{
 
 use crate::{decode::Picture, gpu::{Gpu, compile_hlsl}};
 
-const HLSL: &str = r#"
+const HLSL: &str = concat!(
+    r#"
 Texture2DArray<float>  t_y      : register(t0);
 Texture2DArray<float2> t_uv     : register(t1);
 Texture2DArray<float4> t_ayuv   : register(t2);
@@ -58,7 +60,8 @@ cbuffer consts : register(b0) {
     float2 dst_off;  // top left of the picture in the back buffer
     float2 scale;    // picture pixels per back buffer pixel
     float  mode;     // 0 exact or bilinear, 1 enlarge, 2 shrink 2x2, 3 shrink 4x4
-    float3 pad;
+    float  sdr_white_nits; // viewer display SDR white level in nits (for HDR10 cursor)
+    float2 pad;
 };
 
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
@@ -73,6 +76,20 @@ float3 to_rgb(float3 yuv) {
     return saturate(float3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u));
 }
 
+// 10-bit P010 (upper 10 bits of 16-bit UNORM) BT.2020 NCL limited range -> PQ BT.2020 RGB [0..1]
+float3 p010_to_pq_rgb(float3 yuv) {
+    const float UNORM16_TO_10 = 65535.0 / 64.0;
+    float y = (yuv.x * UNORM16_TO_10 - 64.0) / 876.0;
+    float cb = (yuv.y * UNORM16_TO_10 - 512.0) / 896.0;
+    float cr = (yuv.z * UNORM16_TO_10 - 512.0) / 896.0;
+    float r = y + 1.4746 * cr;
+    float g = y - 0.1645531268 * cb - 0.5713531268 * cr;
+    float b = y + 1.8814 * cb;
+    return saturate(float3(r, g, b));
+}
+"#,
+    crate::hdr::viewer_hdr_hlsl!(),
+    r#"
 // Picture pixel coordinates (pixel i's centre at i + 0.5), kept inside the
 // visible picture: the texture's padding holds anything.
 float2 inside(float2 p, float lo) { return clamp(p, lo, src_px - lo); }
@@ -124,22 +141,31 @@ float3 ayuv_cr(float2 p) {
 
 float2 src_pos(float4 pos) { return (pos.xy - dst_off) * scale; }
 
-float4 ps_nv12(float4 pos : SV_Position) : SV_Target {
-    float2 p = src_pos(pos);
-    float3 yuv;
+float3 sample_420(float2 p) {
     if (mode < 0.5) {
-        yuv = nv12(p);
+        return nv12(p);
     } else if (mode < 1.5) {
-        yuv = float3(luma_cr(p), chroma(p));
+        return float3(luma_cr(p), chroma(p));
     } else {
         int n = mode < 2.5 ? 2 : 4;
-        yuv = 0;
+        float3 yuv = 0;
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
                 yuv += nv12(p + (float2(i, j) + 0.5 - n * 0.5) / n * scale);
-        yuv /= n * n;
+        return yuv / (n * n);
     }
-    return float4(to_rgb(yuv), 1.0);
+}
+
+float4 ps_nv12(float4 pos : SV_Position) : SV_Target {
+    return float4(to_rgb(sample_420(src_pos(pos))), 1.0);
+}
+
+float4 ps_p010_hdr(float4 pos : SV_Position) : SV_Target {
+    return float4(p010_to_pq_rgb(sample_420(src_pos(pos))), 1.0);
+}
+
+float4 ps_p010_sdr(float4 pos : SV_Position) : SV_Target {
+    return float4(pq_bt2020_to_srgb(p010_to_pq_rgb(sample_420(src_pos(pos)))), 1.0);
 }
 
 float4 ps_ayuv(float4 pos : SV_Position) : SV_Target {
@@ -163,7 +189,17 @@ float4 ps_ayuv(float4 pos : SV_Position) : SV_Target {
 float4 ps_cursor(float4 pos : SV_Position) : SV_Target {
     return t_cursor.SampleLevel(smp, (pos.xy - dst_off) * scale, 0);
 }
-"#;
+
+float4 ps_cursor_hdr(float4 pos : SV_Position) : SV_Target {
+    float4 c = t_cursor.SampleLevel(smp, (pos.xy - dst_off) * scale, 0);
+    if (c.a <= 1e-4) return float4(0.0, 0.0, 0.0, 0.0);
+    // Unpremultiply sRGB cursor, encode to PQ BT.2020 at viewer SDR white level, re-premultiply.
+    float3 straight = saturate(c.rgb / c.a);
+    float3 pq = srgb_to_pq_bt2020(straight, sdr_white_nits);
+    return float4(pq * c.a, c.a);
+}
+"#
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -173,12 +209,14 @@ struct Consts {
     dst_off: [f32; 2],
     scale: [f32; 2],
     mode: f32,
-    pad: [f32; 3],
+    sdr_white_nits: f32,
+    pad: [f32; 2],
 }
 
-/// Shader views of one picture: luma and chroma planes, or the AYUV picture.
+/// Shader views of one picture: NV12, 10-bit P010, or AYUV.
 enum Views {
     Nv12(ID3D11ShaderResourceView, ID3D11ShaderResourceView),
+    P010(ID3D11ShaderResourceView, ID3D11ShaderResourceView),
     Ayuv(ID3D11ShaderResourceView),
 }
 
@@ -192,8 +230,11 @@ struct Readable {
 pub struct ToRgb {
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
+    ps_p010_hdr: ID3D11PixelShader,
+    ps_p010_sdr: ID3D11PixelShader,
     ps_ayuv: ID3D11PixelShader,
     ps_cursor: ID3D11PixelShader,
+    ps_cursor_hdr: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
     blend_alpha: ID3D11BlendState,
@@ -231,16 +272,25 @@ impl ToRgb {
         unsafe {
             let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
             let nv12_blob = compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0"))?;
+            let p010_hdr_blob = compile_hlsl(HLSL, s!("ps_p010_hdr"), s!("ps_5_0"))?;
+            let p010_sdr_blob = compile_hlsl(HLSL, s!("ps_p010_sdr"), s!("ps_5_0"))?;
             let ayuv_blob = compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0"))?;
             let cur_blob = compile_hlsl(HLSL, s!("ps_cursor"), s!("ps_5_0"))?;
+            let cur_hdr_blob = compile_hlsl(HLSL, s!("ps_cursor_hdr"), s!("ps_5_0"))?;
             let mut vs = None;
             gpu.device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
             let mut ps_nv12 = None;
             gpu.device.CreatePixelShader(&nv12_blob, None, Some(&mut ps_nv12)).context("CreatePixelShader(NV12)")?;
+            let mut ps_p010_hdr = None;
+            gpu.device.CreatePixelShader(&p010_hdr_blob, None, Some(&mut ps_p010_hdr)).context("CreatePixelShader(P010 HDR)")?;
+            let mut ps_p010_sdr = None;
+            gpu.device.CreatePixelShader(&p010_sdr_blob, None, Some(&mut ps_p010_sdr)).context("CreatePixelShader(P010 SDR)")?;
             let mut ps_ayuv = None;
             gpu.device.CreatePixelShader(&ayuv_blob, None, Some(&mut ps_ayuv)).context("CreatePixelShader(AYUV)")?;
             let mut ps_cursor = None;
             gpu.device.CreatePixelShader(&cur_blob, None, Some(&mut ps_cursor)).context("CreatePixelShader(Cursor)")?;
+            let mut ps_cursor_hdr = None;
+            gpu.device.CreatePixelShader(&cur_hdr_blob, None, Some(&mut ps_cursor_hdr)).context("CreatePixelShader(Cursor HDR)")?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -283,8 +333,11 @@ impl ToRgb {
             Ok(ToRgb {
                 vs: vs.context("no vs")?,
                 ps_nv12: ps_nv12.context("no ps")?,
+                ps_p010_hdr: ps_p010_hdr.context("no ps_p010_hdr")?,
+                ps_p010_sdr: ps_p010_sdr.context("no ps_p010_sdr")?,
                 ps_ayuv: ps_ayuv.context("no ps")?,
                 ps_cursor: ps_cursor.context("no ps_cursor")?,
+                ps_cursor_hdr: ps_cursor_hdr.context("no ps_cursor_hdr")?,
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
                 blend_alpha: blend_alpha.context("no blend")?,
@@ -313,8 +366,9 @@ impl ToRgb {
         };
         Ok(match format {
             DXGI_FORMAT_NV12 => Views::Nv12(srv(DXGI_FORMAT_R8_UNORM)?, srv(DXGI_FORMAT_R8G8_UNORM)?),
+            DXGI_FORMAT_P010 => Views::P010(srv(DXGI_FORMAT_R16_UNORM)?, srv(DXGI_FORMAT_R16G16_UNORM)?),
             DXGI_FORMAT_AYUV => Views::Ayuv(srv(DXGI_FORMAT_R8G8B8A8_UNORM)?),
-            f => bail!("picture in format {}, not NV12 or AYUV", f.0),
+            f => bail!("picture in format {}, not NV12, P010, or AYUV", f.0),
         })
     }
 
@@ -368,13 +422,15 @@ impl ToRgb {
     /// Draws the top-left `stream` pixels of `pic` into `dest` of the target;
     /// the rest of the target becomes black.
     pub fn draw(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), rtv: &ID3D11RenderTargetView, dest: RECT) -> Result<()> {
-        self.draw_inner(gpu, pic, stream, rtv, dest, None, true)
+        self.draw_inner(gpu, pic, stream, rtv, dest, None, true, false)
     }
 
     /// Like [`Self::draw`], but skips clearing the render target when `dest`
-    /// covers the entire `rt_size` back buffer, and clips the D3D11 viewport
-    /// cleanly to `rt_size` when `dest` extends past it (`ScaleMode::Fill`).
-    pub fn draw_target(
+    /// covers the entire `rt_size` back buffer, clips the D3D11 viewport
+    /// cleanly to `rt_size` when `dest` extends past it (`ScaleMode::Fill`),
+    /// and selects HDR10 passthrough vs SDR tone mapping for P010 inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_target_hdr(
         &mut self,
         gpu: &Gpu,
         pic: &Picture,
@@ -382,9 +438,10 @@ impl ToRgb {
         rtv: &ID3D11RenderTargetView,
         dest: RECT,
         rt_size: (u32, u32),
+        target_hdr10: bool,
     ) -> Result<()> {
         let needs_clear = dest.left > 0 || dest.top > 0 || dest.right < rt_size.0 as i32 || dest.bottom < rt_size.1 as i32;
-        self.draw_inner(gpu, pic, stream, rtv, dest, Some(rt_size), needs_clear)
+        self.draw_inner(gpu, pic, stream, rtv, dest, Some(rt_size), needs_clear, target_hdr10)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,6 +454,7 @@ impl ToRgb {
         dest: RECT,
         rt_size: Option<(u32, u32)>,
         needs_clear: bool,
+        target_hdr10: bool,
     ) -> Result<()> {
         const NONE_SRVS: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -419,17 +477,23 @@ impl ToRgb {
             dst_off: [dest.left as f32, dest.top as f32],
             scale: [sw / dw, sh / dh],
             mode: mode((dw / sw).min(dh / sh) as f64),
-            pad: [0.0; 3],
+            sdr_white_nits: 200.0,
+            pad: [0.0; 2],
         };
         if self.last != Some(consts) {
             unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
             self.last = Some(consts);
         }
-        let (nv12, srvs, count) = match self.views_for(gpu, pic, &desc)? {
-            Views::Nv12(y, uv) => (true, [Some(y.clone()), Some(uv.clone())], 2),
-            Views::Ayuv(a) => (false, [Some(a.clone()), None], 1),
+        let (kind, srvs, count) = match self.views_for(gpu, pic, &desc)? {
+            Views::Nv12(y, uv) => (0u8, [Some(y.clone()), Some(uv.clone())], 2),
+            Views::P010(y, uv) => (1u8, [Some(y.clone()), Some(uv.clone())], 2),
+            Views::Ayuv(a) => (2u8, [Some(a.clone()), None], 1),
         };
-        let (ps, first) = if nv12 { (&self.ps_nv12, 0) } else { (&self.ps_ayuv, 2) };
+        let (ps, first) = match kind {
+            0 => (&self.ps_nv12, 0),
+            1 => (if target_hdr10 { &self.ps_p010_hdr } else { &self.ps_p010_sdr }, 0),
+            _ => (&self.ps_ayuv, 2),
+        };
         unsafe {
             let c = &gpu.ctx;
             if needs_clear {
@@ -463,9 +527,10 @@ impl ToRgb {
     }
 
     /// Alpha-blends a BGRA cursor image onto `rtv` at `(dst_x, dst_y)` with size `(dst_w, dst_h)`,
-    /// clipped to `clip_dest`.
+    /// clipped to `clip_dest`. When `target_hdr10` is true, maps sRGB cursor luminance to PQ BT.2020
+    /// using `sdr_white_nits` so the cursor matches desktop brightness on HDR displays.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_cursor(
+    pub fn draw_cursor_hdr(
         &mut self,
         gpu: &Gpu,
         rtv: &ID3D11RenderTargetView,
@@ -478,6 +543,8 @@ impl ToRgb {
         dst_w: f32,
         dst_h: f32,
         clip_dest: RECT,
+        target_hdr10: bool,
+        sdr_white_nits: f32,
     ) -> Result<()> {
         if src_w == 0 || src_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 || bgra.len() < src_w as usize * src_h as usize * 4 {
             return Ok(());
@@ -531,7 +598,8 @@ impl ToRgb {
             dst_off: [dst_x, dst_y],
             scale: [1.0 / dst_w, 1.0 / dst_h],
             mode: 0.0,
-            pad: [0.0; 3],
+            sdr_white_nits: sdr_white_nits.clamp(80.0, 500.0),
+            pad: [0.0; 2],
         };
         if self.last != Some(consts) {
             unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
@@ -555,7 +623,7 @@ impl ToRgb {
             c.OMSetBlendState(&self.blend_alpha, None, u32::MAX);
             c.OMSetDepthStencilState(None, 0);
             c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            c.PSSetShader(&self.ps_cursor, None);
+            c.PSSetShader(if target_hdr10 { &self.ps_cursor_hdr } else { &self.ps_cursor }, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
             c.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
@@ -578,5 +646,11 @@ mod tests {
         assert_eq!(super::mode(0.85), 1.0, "default window mild downscale stays sharp");
         assert_eq!(super::mode(0.65), 2.0, "moderate downscale uses 2x2 supersampling");
         assert_eq!(super::mode(0.3), 3.0, "shrinking a lot");
+    }
+
+    #[test]
+    fn hlsl_nv12_p010_and_hdr_shaders_compile() {
+        let gpu = crate::gpu::Gpu::warp().expect("WARP GPU");
+        let _ = super::ToRgb::new(&gpu).expect("ToRgb shaders including P010 HDR/SDR and HDR cursor must compile");
     }
 }

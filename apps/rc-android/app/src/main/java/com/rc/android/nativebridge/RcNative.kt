@@ -37,7 +37,8 @@ interface NativeCallback {
     fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
-    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
+    fun onHdrState(sessionToken: Long, hostHdr: Boolean, streamingHdr: Boolean)
+    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, hdr: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
     fun onAudioState(sessionToken: Long, audioJson: String)
     fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray)
 }
@@ -114,6 +115,8 @@ object RcNative {
         yuv444: Boolean,
         autoFps: Boolean,
     )
+    external fun nativeSetAdaptiveBitrate(mode: Int)
+    external fun nativeSetHdrMode(mode: Int)
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeSendMouseButton(button: Int, down: Boolean)

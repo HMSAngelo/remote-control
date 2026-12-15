@@ -606,6 +606,7 @@ pub(super) fn run_connected(
                         HOST_POPOUTS.store(false, Ordering::Release);
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         sh.gamepad_dgram_ready.store(false, Ordering::Release);
+                        crate::quality::reset_streaming_ext();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
@@ -684,6 +685,7 @@ pub(super) fn run_connected(
                         HOST_POPOUTS.store(false, Ordering::Release);
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         sh.gamepad_dgram_ready.store(false, Ordering::Release);
+                        crate::quality::reset_streaming_ext();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");

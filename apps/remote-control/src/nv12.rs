@@ -20,7 +20,10 @@ use windows::{
             ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
             ID3D11VertexShader,
         },
-        Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
+        Dxgi::Common::{
+            DXGI_FORMAT_P010, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
     },
     core::{PCSTR, s},
 };
@@ -52,6 +55,7 @@ VsOut vs_main(uint id : SV_VertexID) {
 }
 "#,
     crate::hdr::hdr_to_srgb_hlsl!(),
+    crate::hdr::scrgb_to_pq_bt2020_hlsl!(),
     r#"
 float ps_y(VsOut i) : SV_Target {
     float3 c = src.Sample(smp, i.uv).rgb;
@@ -186,6 +190,56 @@ float2 ps_uv_down_hdr(VsOut i) : SV_Target {
     float v = (c.r - y) / 1.5748;
     return float2((u * 224.0 + 128.0) / 255.0, (v * 224.0 + 128.0) / 255.0);
 }
+
+// ---- Native 10-bit HDR10 (PQ ST.2084 / BT.2020 NCL) -> DXGI_FORMAT_P010 ----
+// P010 stores 10-bit limited-range samples in the upper 10 bits of 16-bit UNORM
+// (`val10 << 6`, so normalized value = val10 * (64.0 / 65535.0)).
+static const float P010_SCALE = 64.0 / 65535.0;
+static const float3 BT2020_LUMA = float3(0.2627, 0.6780, 0.0593);
+
+float ps_y_p010(VsOut i) : SV_Target {
+    float3 pq = scrgb_to_pq_bt2020(src.Sample(smp, i.uv).rgb);
+    float y = dot(pq, BT2020_LUMA);
+    return (y * 876.0 + 64.0) * P010_SCALE;
+}
+
+float2 ps_uv_p010(VsOut i) : SV_Target {
+    float2 base = i.uv + float2(uv_shift_x, 0.0);
+    float3 pq = scrgb_to_pq_bt2020(src.Sample(smp, base).rgb);
+    float y = dot(pq, BT2020_LUMA);
+    float u = (pq.b - y) / 1.8814;
+    float v = (pq.r - y) / 1.4746;
+    return float2((u * 896.0 + 512.0) * P010_SCALE, (v * 896.0 + 512.0) * P010_SCALE);
+}
+
+float ps_y_down_p010(VsOut i) : SV_Target {
+    float3 lin = 0.25 * (
+        src.Sample(smp, i.uv + float2(-step_x, -step_y)).rgb +
+        src.Sample(smp, i.uv + float2( step_x, -step_y)).rgb +
+        src.Sample(smp, i.uv + float2(-step_x,  step_y)).rgb +
+        src.Sample(smp, i.uv + float2( step_x,  step_y)).rgb
+    );
+    float3 pq = scrgb_to_pq_bt2020(lin);
+    float y = dot(pq, BT2020_LUMA);
+    return (y * 876.0 + 64.0) * P010_SCALE;
+}
+
+float2 ps_uv_down_p010(VsOut i) : SV_Target {
+    float2 base = i.uv + float2(uv_shift_x, 0.0);
+    float uv_step_x = 2.0 * step_x;
+    float uv_step_y = 2.0 * step_y;
+    float3 lin = 0.25 * (
+        src.Sample(smp, base + float2(-uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
+    );
+    float3 pq = scrgb_to_pq_bt2020(lin);
+    float y = dot(pq, BT2020_LUMA);
+    float u = (pq.b - y) / 1.8814;
+    float v = (pq.r - y) / 1.4746;
+    return float2((u * 896.0 + 512.0) * P010_SCALE, (v * 896.0 + 512.0) * P010_SCALE);
+}
 "#
 );
 
@@ -206,6 +260,7 @@ pub struct Nv12Views {
     rtv_uv: ID3D11RenderTargetView,
     downscale: bool,
     hdr: bool,
+    p010: bool,
 }
 
 pub struct ToNv12 {
@@ -218,6 +273,10 @@ pub struct ToNv12 {
     ps_uv_hdr: ID3D11PixelShader,
     ps_y_down_hdr: ID3D11PixelShader,
     ps_uv_down_hdr: ID3D11PixelShader,
+    ps_y_p010: ID3D11PixelShader,
+    ps_uv_p010: ID3D11PixelShader,
+    ps_y_down_p010: ID3D11PixelShader,
+    ps_uv_down_p010: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
     consts: ID3D11Buffer,
@@ -249,6 +308,10 @@ impl ToNv12 {
             let ps_uv_hdr = create_ps(s!("ps_uv_hdr"), "UV HDR")?;
             let ps_y_down_hdr = create_ps(s!("ps_y_down_hdr"), "Y down HDR")?;
             let ps_uv_down_hdr = create_ps(s!("ps_uv_down_hdr"), "UV down HDR")?;
+            let ps_y_p010 = create_ps(s!("ps_y_p010"), "Y P010")?;
+            let ps_uv_p010 = create_ps(s!("ps_uv_p010"), "UV P010")?;
+            let ps_y_down_p010 = create_ps(s!("ps_y_down_p010"), "Y down P010")?;
+            let ps_uv_down_p010 = create_ps(s!("ps_uv_down_p010"), "UV down P010")?;
 
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -296,6 +359,10 @@ impl ToNv12 {
                 ps_uv_hdr,
                 ps_y_down_hdr,
                 ps_uv_down_hdr,
+                ps_y_p010,
+                ps_uv_p010,
+                ps_y_down_p010,
+                ps_uv_down_p010,
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
                 consts: consts.context("no consts")?,
@@ -327,43 +394,49 @@ impl ToNv12 {
             let downscale = src_desc.Width > self.out.0 || src_desc.Height > self.out.1;
             let hdr = src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
+            let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+            dst_nv12.GetDesc(&mut dst_desc);
+            let p010 = dst_desc.Format == DXGI_FORMAT_P010;
+
             let mut srv = None;
             gpu.device.CreateShaderResourceView(src, None, Some(&mut srv)).context("NV12 src SRV")?;
             let y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
+                Format: if p010 { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM },
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
             };
             let mut rtv_y = None;
-            gpu.device.CreateRenderTargetView(dst_nv12, Some(&y_desc), Some(&mut rtv_y)).context("NV12 Y RTV")?;
+            gpu.device.CreateRenderTargetView(dst_nv12, Some(&y_desc), Some(&mut rtv_y)).context("NV12/P010 Y RTV")?;
             let uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8_UNORM,
+                Format: if p010 { DXGI_FORMAT_R16G16_UNORM } else { DXGI_FORMAT_R8G8_UNORM },
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
             };
             let mut rtv_uv = None;
-            gpu.device.CreateRenderTargetView(dst_nv12, Some(&uv_desc), Some(&mut rtv_uv)).context("NV12 UV RTV")?;
+            gpu.device.CreateRenderTargetView(dst_nv12, Some(&uv_desc), Some(&mut rtv_uv)).context("NV12/P010 UV RTV")?;
             let rtv_y = rtv_y.context("no rtv_y")?;
             let rtv_uv = rtv_uv.context("no rtv_uv")?;
-            let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
-            dst_nv12.GetDesc(&mut dst_desc);
             if dst_desc.Width > self.out.0 || dst_desc.Height > self.out.1 {
-                // Pre-fill alignment padding with black (Y=16, UV=128) so edges stay dark instead of green.
-                gpu.ctx.ClearRenderTargetView(&rtv_y, &[16.0 / 255.0, 0.0, 0.0, 1.0]);
-                gpu.ctx.ClearRenderTargetView(&rtv_uv, &[0.5, 0.5, 0.0, 1.0]);
+                // Pre-fill alignment padding with limited-range black so edges stay dark instead of green.
+                let y_black = if p010 { 4096.0 / 65535.0 } else { 16.0 / 255.0 };
+                let uv_mid = if p010 { 32768.0 / 65535.0 } else { 0.5 };
+                gpu.ctx.ClearRenderTargetView(&rtv_y, &[y_black, 0.0, 0.0, 1.0]);
+                gpu.ctx.ClearRenderTargetView(&rtv_uv, &[uv_mid, uv_mid, 0.0, 1.0]);
             }
-            Ok(Nv12Views { srv: srv.context("no srv")?, rtv_y, rtv_uv, downscale, hdr })
+            Ok(Nv12Views { srv: srv.context("no srv")?, rtv_y, rtv_uv, downscale, hdr, p010 })
         }
     }
 
     pub fn run(&self, gpu: &Gpu, views: &Nv12Views) {
         unsafe {
             let c = &gpu.ctx;
-            let (ps_y, ps_uv) = match (views.hdr, views.downscale) {
-                (false, false) => (&self.ps_y, &self.ps_uv),
-                (false, true) => (&self.ps_y_down, &self.ps_uv_down),
-                (true, false) => (&self.ps_y_hdr, &self.ps_uv_hdr),
-                (true, true) => (&self.ps_y_down_hdr, &self.ps_uv_down_hdr),
+            let (ps_y, ps_uv) = match (views.p010, views.hdr, views.downscale) {
+                (true, _, false) => (&self.ps_y_p010, &self.ps_uv_p010),
+                (true, _, true) => (&self.ps_y_down_p010, &self.ps_uv_down_p010),
+                (false, false, false) => (&self.ps_y, &self.ps_uv),
+                (false, false, true) => (&self.ps_y_down, &self.ps_uv_down),
+                (false, true, false) => (&self.ps_y_hdr, &self.ps_uv_hdr),
+                (false, true, true) => (&self.ps_y_down_hdr, &self.ps_uv_down_hdr),
             };
             c.IASetInputLayout(None);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

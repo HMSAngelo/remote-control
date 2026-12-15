@@ -676,6 +676,7 @@ fn stream(
             multi_touch_supported: false,
             host_mac: true,
             gamepad_dgram_supported: false,
+            stream_ext_supported: true,
         },
     };
     let _ = info.send(info_msg(&enc));
@@ -896,7 +897,7 @@ fn stream(
                 }
             }
         }
-        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
+        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, hdr: false, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));

@@ -181,6 +181,7 @@ mod tests {
                 key,
                 hevc: false,
                 yuv444: false,
+                hdr: false,
                 width: 1920,
                 height: 1080,
                 host_us: 0,

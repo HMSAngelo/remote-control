@@ -137,6 +137,8 @@ pub struct Encoder {
     pub format: Codec,
     /// Takes AYUV and encodes 4:4:4 (see `EncOptions::yuv444`).
     pub yuv444: bool,
+    /// Takes P010 and encodes 10-bit HEVC Main10 HDR10 (PQ ST.2084 / BT.2020).
+    pub hdr: bool,
     pub bitrate: u32,
     /// The encoder answered a bitrate change with a key frame nobody asked
     /// for (Intel Quick Sync MFT does). Bitrate changes are then expensive: a
@@ -194,6 +196,8 @@ pub struct EncOptions {
     /// HEVC only: full colour resolution (Main 4:4:4 profile, AYUV input)
     /// instead of 4:2:0 (NV12), so coloured text stays sharp.
     pub yuv444: bool,
+    /// HEVC only: 10-bit HDR10 (Main10 profile, P010 input, BT.2020 + PQ ST.2084).
+    pub hdr: bool,
     /// Allow activating Media Foundation HEVC on Intel GPUs (only for `enc-test`;
     /// production paths forbid it because Intel's MF HEVC MFT hangs/poisons).
     pub allow_untrusted_hevc: bool,
@@ -208,6 +212,7 @@ impl Default for EncOptions {
             layers_hint: true,
             scenario_hint: true,
             yuv444: false,
+            hdr: false,
             allow_untrusted_hevc: false,
         }
     }
@@ -274,7 +279,7 @@ impl Encoder {
         opts: EncOptions,
         extra: &[(&'static str, GUID, u64)],
     ) -> Result<Encoder> {
-        if extra.is_empty() && !opts.yuv444 && crate::qsv::is_available(luid) {
+        if extra.is_empty() && !opts.yuv444 && !opts.hdr && crate::qsv::is_available(luid) {
             match crate::qsv::QsvEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
                 Ok(qsv) => {
                     let name = qsv.name.clone();
@@ -285,6 +290,7 @@ impl Encoder {
                         name,
                         format,
                         yuv444: false,
+                        hdr: false,
                         bitrate,
                         rekeys_on_rate_change: false,
                     });
@@ -368,25 +374,46 @@ impl Encoder {
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             let yuv444 = opts.yuv444 && opts.codec == Codec::Hevc;
+            let hdr = opts.hdr && opts.codec == Codec::Hevc && !yuv444;
             let profile = match opts.codec {
                 Codec::H264 => eAVEncH264VProfile_High.0 as u32,
                 Codec::Hevc if yuv444 => eAVEncH265VProfile_Main_444_8.0 as u32,
+                Codec::Hevc if hdr => eAVEncH265VProfile_Main_420_10.0 as u32,
                 Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
             };
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-            out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            if hdr {
+                let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
+                let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
+                let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
+            } else {
+                out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+                out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+                let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            }
             mft.SetOutputType(0, &out, 0).context("SetOutputType")?;
 
-            let format = if yuv444 { MFVideoFormat_AYUV } else { MFVideoFormat_NV12 };
+            let format = if yuv444 {
+                MFVideoFormat_AYUV
+            } else if hdr {
+                MFVideoFormat_P010
+            } else {
+                MFVideoFormat_NV12
+            };
             let input = (0..)
                 .map_while(|i| mft.GetInputAvailableType(0, i).ok())
                 .find(|t| mf::subtype(t) == Some(format))
-                .with_context(|| format!("encoder does not take {}", if yuv444 { "AYUV" } else { "NV12" }))?;
+                .with_context(|| format!("encoder does not take {}", if yuv444 { "AYUV" } else if hdr { "P010" } else { "NV12" }))?;
             input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
             input.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
+            if hdr {
+                let _ = input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
+                let _ = input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                let _ = input.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32);
+                let _ = input.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32);
+            }
             mft.SetInputType(0, &input, 0).context("SetInputType")?;
 
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -420,6 +447,7 @@ impl Encoder {
                 name,
                 format: opts.codec,
                 yuv444,
+                hdr,
                 bitrate,
                 rekeys_on_rate_change: false,
             })
@@ -497,6 +525,7 @@ impl Encoder {
                 name,
                 format: Codec::H264,
                 yuv444: false,
+                hdr: false,
                 bitrate,
                 rekeys_on_rate_change: false,
             })

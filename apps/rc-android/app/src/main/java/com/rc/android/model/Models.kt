@@ -2,6 +2,7 @@ package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.TouchpadRotation
+import com.rc.android.input.WinKeyRemap
 import java.util.Locale
 
 enum class AppLayer {
@@ -303,6 +304,40 @@ data class HostCursor(
         this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
 }
 
+/** Smart / adaptive bitrate controller mode negotiated with the host. */
+enum class AdaptiveBitrateMode(val wireValue: Int, val prefValue: String) {
+    Balanced(0, "balanced"),
+    Conservative(1, "conservative"),
+    Aggressive(2, "aggressive"),
+    Off(3, "off"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): AdaptiveBitrateMode = when (raw) {
+            "conservative" -> Conservative
+            "aggressive" -> Aggressive
+            "off" -> Off
+            else -> Balanced
+        }
+    }
+}
+
+/** 10-bit HDR10 streaming preference. */
+enum class HdrMode(val wireValue: Int, val prefValue: String) {
+    Auto(1, "auto"),
+    On(2, "on"),
+    Off(0, "off"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): HdrMode = when (raw) {
+            "on" -> On
+            "off" -> Off
+            else -> Auto
+        }
+    }
+}
+
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
@@ -310,6 +345,10 @@ data class QualityPrefs(
     val fpsPreset: Int = 0,
     /** 0 = 自动, 5 / 10 / 20 / 40 / 80 / 120 / 150 Mbps */
     val mbpsPreset: Int = 0,
+    /** 智能码率模式：均衡 / 稳定 / 画质 / 关闭(固定) */
+    val adaptiveMode: AdaptiveBitrateMode = AdaptiveBitrateMode.Balanced,
+    /** HDR 10-bit 串流模式：自动 / 开启 / 关闭 */
+    val hdrMode: HdrMode = HdrMode.Auto,
     /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
     val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
@@ -509,6 +548,10 @@ data class RcUiState(
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val touchpadRotation: TouchpadRotation = TouchpadRotation.Auto,
     val naturalScroll: Boolean = false,
+    val moonlightShortcuts: Boolean = true,
+    val winKeyRemap: WinKeyRemap = WinKeyRemap.Default,
+    val hostHdrAvailable: Boolean = false,
+    val streamingHdr: Boolean = false,
     val extendedDisplayEdge: ExtendedDisplayEdge = ExtendedDisplayEdge.Right,
     val extendedDisplayMode: Boolean = false,
     val extendedDisplayPending: Boolean = false,
@@ -574,6 +617,8 @@ data class RcUiState(
         cursorVisible = true,
         cursorMetaKind = 0,
         remoteRelativeMouse = false,
+        hostHdrAvailable = false,
+        streamingHdr = false,
         extendedDisplayMode = false,
         extendedDisplayPending = false,
         extendedVirtualId = null,

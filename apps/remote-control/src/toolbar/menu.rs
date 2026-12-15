@@ -40,18 +40,21 @@ fn menu_footer() -> String {
     match quality::streaming() {
         None => tr("等对方发来画面…", "Waiting for remote display…").into(),
         Some(((w, h), s)) => {
+            let (_, streaming_hdr) = quality::hdr_state();
             if is_en() {
                 format!(
-                    "Now {w}×{h} · {} fps · max {} Mbps{}",
+                    "Now {w}×{h} · {} fps · base {} Mbps{}{}",
                     s.fps,
                     mbps_text(s.max_kbps),
+                    if streaming_hdr { " · HDR10" } else { "" },
                     if s.yuv444 { " · Sharp text" } else { "" }
                 )
             } else {
                 format!(
-                    "现在 {w}×{h} · {} 帧/秒 · 最高 {} Mbps{}",
+                    "现在 {w}×{h} · {} 帧/秒 · 基准 {} Mbps{}{}",
                     s.fps,
                     mbps_text(s.max_kbps),
+                    if streaming_hdr { " · HDR10" } else { "" },
                     if s.yuv444 { " · 文字清晰" } else { "" }
                 )
             }
@@ -78,6 +81,20 @@ pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             quality::BITRATES
                 .iter()
                 .map(|&v| (Chip::Mbps(v), if v == 0 { auto.into() } else { format!("{v}M") }))
+                .collect(),
+        ),
+        (
+            tr("智能码率", "Smart rate"),
+            quality::ADAPTIVE_MODES
+                .iter()
+                .map(|&m| (Chip::Adaptive(m), m.label().to_string()))
+                .collect(),
+        ),
+        (
+            tr("HDR", "HDR"),
+            quality::HDR_MODES
+                .iter()
+                .map(|&h| (Chip::Hdr(h), h.label().to_string()))
                 .collect(),
         ),
         (

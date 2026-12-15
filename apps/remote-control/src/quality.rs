@@ -109,6 +109,99 @@ impl ScaleMode {
     }
 }
 
+/// Host-driven smart/adaptive bitrate strategy (`ADAPTIVE_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdaptiveChoice {
+    #[default]
+    Balanced,
+    Conservative,
+    Aggressive,
+    Off,
+}
+
+impl AdaptiveChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            AdaptiveChoice::Balanced => crate::i18n::tr("均衡", "Balanced"),
+            AdaptiveChoice::Conservative => crate::i18n::tr("稳定", "Stable"),
+            AdaptiveChoice::Aggressive => crate::i18n::tr("画质", "Quality"),
+            AdaptiveChoice::Off => crate::i18n::tr("关闭", "Fixed"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdaptiveChoice::Balanced => "balanced",
+            AdaptiveChoice::Conservative => "conservative",
+            AdaptiveChoice::Aggressive => "aggressive",
+            AdaptiveChoice::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "balanced" => Some(AdaptiveChoice::Balanced),
+            "conservative" => Some(AdaptiveChoice::Conservative),
+            "aggressive" => Some(AdaptiveChoice::Aggressive),
+            "off" => Some(AdaptiveChoice::Off),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            AdaptiveChoice::Balanced => crate::proto::ADAPTIVE_BALANCED,
+            AdaptiveChoice::Conservative => crate::proto::ADAPTIVE_CONSERVATIVE,
+            AdaptiveChoice::Aggressive => crate::proto::ADAPTIVE_AGGRESSIVE,
+            AdaptiveChoice::Off => crate::proto::ADAPTIVE_OFF,
+        }
+    }
+}
+
+/// End-to-end 10-bit HDR10 streaming mode (`HDR_MODE_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrChoice {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl HdrChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            HdrChoice::Auto => crate::i18n::tr("自动", "Auto"),
+            HdrChoice::On => crate::i18n::tr("开启", "On"),
+            HdrChoice::Off => crate::i18n::tr("关闭", "Off"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HdrChoice::Auto => "auto",
+            HdrChoice::On => "on",
+            HdrChoice::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(HdrChoice::Auto),
+            "on" => Some(HdrChoice::On),
+            "off" => Some(HdrChoice::Off),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            HdrChoice::Off => crate::proto::HDR_MODE_OFF,
+            HdrChoice::Auto => crate::proto::HDR_MODE_AUTO,
+            HdrChoice::On => crate::proto::HDR_MODE_ON,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub res: Res,
@@ -122,6 +215,10 @@ pub struct Choice {
     pub relay_only: bool,
     /// Viewer-local picture scaling mode (Fit / Fill / Stretch).
     pub scale_mode: ScaleMode,
+    /// Smart/adaptive bitrate mode.
+    pub adaptive: AdaptiveChoice,
+    /// End-to-end 10-bit HDR10 preference.
+    pub hdr: HdrChoice,
 }
 
 impl Default for Choice {
@@ -133,6 +230,8 @@ impl Default for Choice {
             sharp: false,
             relay_only: false,
             scale_mode: ScaleMode::Fit,
+            adaptive: AdaptiveChoice::Balanced,
+            hdr: HdrChoice::Auto,
         }
     }
 }
@@ -154,6 +253,13 @@ impl Res {
 pub const RESOLUTIONS: [Res; 5] = [Res::Auto, Res::Native, Res::Short(1440), Res::Short(1080), Res::Short(720)];
 pub const FRAME_RATES: [u8; 6] = [0, 30, 60, 120, 144, 240];
 pub const BITRATES: [u16; 7] = [0, 10, 20, 40, 80, 120, 150];
+pub const ADAPTIVE_MODES: [AdaptiveChoice; 4] = [
+    AdaptiveChoice::Balanced,
+    AdaptiveChoice::Conservative,
+    AdaptiveChoice::Aggressive,
+    AdaptiveChoice::Off,
+];
+pub const HDR_MODES: [HdrChoice; 3] = [HdrChoice::Auto, HdrChoice::On, HdrChoice::Off];
 pub const SCALE_MODES: [ScaleMode; 3] = [ScaleMode::Fit, ScaleMode::Fill, ScaleMode::Stretch];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
@@ -182,6 +288,8 @@ struct State {
     line: Option<UnboundedSender<bool>>,
     /// What the host streams now: picture size and the rest.
     streaming: Option<((u32, u32), Streaming)>,
+    /// Host HDR state reported via `Msg::HdrState` (`(host_hdr, streaming_hdr)`).
+    hdr_state: (bool, bool),
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -226,9 +334,12 @@ impl Choice {
             Res::Native => "native".to_string(),
             Res::Short(s) => s.to_string(),
         };
-        if self.scale_mode == ScaleMode::Fit {
+        if self.scale_mode == ScaleMode::Fit
+            && self.adaptive == AdaptiveChoice::Balanced
+            && self.hdr == HdrChoice::Auto
+        {
             format!("{device}\t{res}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8)
-        } else {
+        } else if self.adaptive == AdaptiveChoice::Balanced && self.hdr == HdrChoice::Auto {
             format!(
                 "{device}\t{res}\t{}\t{}\t{}\t{}\t{}",
                 self.fps,
@@ -237,16 +348,29 @@ impl Choice {
                 self.relay_only as u8,
                 self.scale_mode.as_str()
             )
+        } else {
+            format!(
+                "{device}\t{res}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.fps,
+                self.mbps,
+                self.sharp as u8,
+                self.relay_only as u8,
+                self.scale_mode.as_str(),
+                self.adaptive.as_str(),
+                self.hdr.as_str()
+            )
         }
     }
 
     fn parse(line: &str) -> Option<(&str, Choice)> {
         let f: Vec<&str> = line.trim_end().split('\t').collect();
-        let (device, res, fps, mbps, sharp, relay_only, scale) = match f[..] {
-            [d, r, f, m] => (d, r, f, m, "0", "0", "fit"),
-            [d, r, f, m, s] => (d, r, f, m, s, "0", "fit"),
-            [d, r, f, m, s, o] => (d, r, f, m, s, o, "fit"),
-            [d, r, f, m, s, o, sc] => (d, r, f, m, s, o, sc),
+        let (device, res, fps, mbps, sharp, relay_only, scale, adaptive, hdr) = match f[..] {
+            [d, r, f, m] => (d, r, f, m, "0", "0", "fit", "balanced", "auto"),
+            [d, r, f, m, s] => (d, r, f, m, s, "0", "fit", "balanced", "auto"),
+            [d, r, f, m, s, o] => (d, r, f, m, s, o, "fit", "balanced", "auto"),
+            [d, r, f, m, s, o, sc] => (d, r, f, m, s, o, sc, "balanced", "auto"),
+            [d, r, f, m, s, o, sc, ad] => (d, r, f, m, s, o, sc, ad, "auto"),
+            [d, r, f, m, s, o, sc, ad, hd] => (d, r, f, m, s, o, sc, ad, hd),
             _ => return None,
         };
         let res = match res {
@@ -268,6 +392,8 @@ impl Choice {
                 sharp: flag(sharp)?,
                 relay_only: flag(relay_only)?,
                 scale_mode: ScaleMode::parse(scale)?,
+                adaptive: AdaptiveChoice::parse(adaptive)?,
+                hdr: HdrChoice::parse(hdr)?,
             },
         ))
     }
@@ -354,7 +480,7 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
     SCALE_MODE.store(choice.scale_mode.to_u8(), Ordering::Release);
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
     *STATE.lock().unwrap() =
-        Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+        Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None, hdr_state: (false, false) });
 }
 
 /// The screen under the pointer.
@@ -752,12 +878,28 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
         || s.choice.fps != before.fps
         || s.choice.mbps != before.mbps
         || s.choice.sharp != before.sharp;
+    let adaptive_changed = s.choice.adaptive != before.adaptive;
+    let hdr_changed = s.choice.hdr != before.hdr;
     if s.choice.relay_only != before.relay_only {
         if let Some(l) = &s.line {
             let _ = l.send(s.choice.relay_only);
         }
-    } else if stream_changed {
-        send(s);
+    } else {
+        if stream_changed {
+            send(s);
+        }
+        if s.streaming.is_some_and(|(_, st)| st.stream_ext_supported) {
+            if adaptive_changed
+                && let Some(c) = &s.ctrl
+            {
+                let _ = c.send(Msg::AdaptiveBitrate { mode: s.choice.adaptive.to_wire() });
+            }
+            if hdr_changed
+                && let Some(c) = &s.ctrl
+            {
+                let _ = c.send(Msg::SetHdr { mode: s.choice.hdr.to_wire() });
+            }
+        }
     }
     drop(g);
     if scale_changed {
@@ -859,6 +1001,8 @@ fn takes(now: &Choice, file: &Choice) -> bool {
         || now.mbps != file.mbps
         || now.sharp != file.sharp
         || now.scale_mode != file.scale_mode
+        || now.adaptive != file.adaptive
+        || now.hdr != file.hdr
 }
 
 /// Take the file's picture and ask the host for it. A device without a line is
@@ -879,17 +1023,31 @@ fn reload(device: &str) -> bool {
         || s.choice.mbps != want.mbps
         || s.choice.sharp != want.sharp;
     let scale_changed = s.choice.scale_mode != want.scale_mode;
+    let adaptive_changed = s.choice.adaptive != want.adaptive;
+    let hdr_changed = s.choice.hdr != want.hdr;
     s.choice.res = want.res;
     s.choice.fps = want.fps;
     s.choice.mbps = want.mbps;
     s.choice.sharp = want.sharp;
     s.choice.scale_mode = want.scale_mode;
+    s.choice.adaptive = want.adaptive;
+    s.choice.hdr = want.hdr;
     if scale_changed {
         SCALE_MODE.store(want.scale_mode.to_u8(), Ordering::Release);
     }
     log!("picture: the same as the other windows: {:?}", s.choice);
     if stream_changed {
         send(s);
+    }
+    if s.streaming.is_some_and(|(_, st)| st.stream_ext_supported)
+        && let Some(c) = &s.ctrl
+    {
+        if adaptive_changed {
+            let _ = c.send(Msg::AdaptiveBitrate { mode: s.choice.adaptive.to_wire() });
+        }
+        if hdr_changed {
+            let _ = c.send(Msg::SetHdr { mode: s.choice.hdr.to_wire() });
+        }
     }
     drop(g);
     if scale_changed {
@@ -900,10 +1058,45 @@ fn reload(device: &str) -> bool {
 
 /// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
+    let mut sync_ext = None;
     if let Some(s) = STATE.lock().unwrap().as_mut() {
+        let first_ext = streaming.stream_ext_supported
+            && !s.streaming.is_some_and(|(_, prev)| prev.stream_ext_supported);
         s.streaming = Some((size, streaming));
+        if first_ext
+            && let Some(c) = &s.ctrl
+        {
+            sync_ext = Some((c.clone(), s.choice.adaptive.to_wire(), s.choice.hdr.to_wire()));
+        }
+    }
+    if let Some((c, adaptive, hdr)) = sync_ext {
+        let _ = c.send(Msg::AdaptiveBitrate { mode: adaptive });
+        let _ = c.send(Msg::SetHdr { mode: hdr });
     }
     crate::toolbar::refresh();
+}
+
+/// Resets cached host streaming flags on reconnect so extensions re-sync cleanly.
+pub fn reset_streaming_ext() {
+    if let Some(s) = STATE.lock().unwrap().as_mut() {
+        if let Some((_, st)) = &mut s.streaming {
+            st.stream_ext_supported = false;
+        }
+        s.hdr_state = (false, false);
+    }
+}
+
+/// Host reported HDR state (`Msg::HdrState`).
+pub fn set_hdr_state(host_hdr: bool, streaming_hdr: bool) {
+    if let Some(s) = STATE.lock().unwrap().as_mut() {
+        s.hdr_state = (host_hdr, streaming_hdr);
+    }
+    crate::toolbar::refresh();
+}
+
+/// Returns `(host_hdr_available, streaming_hdr10_active)`.
+pub fn hdr_state() -> (bool, bool) {
+    STATE.lock().unwrap().as_ref().map_or((false, false), |s| s.hdr_state)
 }
 
 /// For the menu's last line: what the host streams now, if it said.
@@ -986,9 +1179,9 @@ mod tests {
     fn lines_round_trip() {
         for c in [
             Choice::default(),
-            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, scale_mode: ScaleMode::Fill },
-            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false, scale_mode: ScaleMode::Stretch },
-            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, scale_mode: ScaleMode::Fit },
+            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, scale_mode: ScaleMode::Fill, adaptive: AdaptiveChoice::Aggressive, hdr: HdrChoice::On },
+            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false, scale_mode: ScaleMode::Stretch, adaptive: AdaptiveChoice::Conservative, hdr: HdrChoice::Off },
+            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Off, hdr: HdrChoice::Auto },
         ] {
             let line = c.line("abc");
             assert_eq!(Choice::parse(&line), Some(("abc", c)), "{line}");
@@ -1014,6 +1207,8 @@ mod tests {
             sharp: true,
             relay_only: true,
             scale_mode: ScaleMode::Fit,
+            adaptive: AdaptiveChoice::Balanced,
+            hdr: HdrChoice::Auto,
         };
         assert!(!takes(&mine, &mine));
         assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
@@ -1029,7 +1224,7 @@ mod tests {
         let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 165, 0, false, true));
-        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, scale_mode: ScaleMode::Fit }.quality(screen);
+        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Balanced, hdr: HdrChoice::Auto }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));

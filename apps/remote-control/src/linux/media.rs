@@ -76,7 +76,7 @@ impl Video {
             }
             let format = Format::choose(frame.width, frame.height, *settings.borrow())?;
             if stream.as_ref().is_none_or(|(current, _)| *current != format) {
-                self.tx.configure(format.fps, f64::from(format.max_bps));
+                self.tx.configure(format.fps, f64::from(format.max_bps), f64::from(format.max_bps));
                 bitrate = (self.tx.bitrate() as u32).min(format.max_bps);
                 let encoder = Encoder::new(format.width, format.height, format.fps, bitrate)?;
                 self.response.blocking_send(format.info())?;
@@ -104,7 +104,7 @@ impl Video {
             let host_us = started.elapsed().as_micros() as u32;
             let header = FrameHeader {
                 width: format.width as u16, height: format.height as u16,
-                hevc: false, yuv444: false, key: packet.key, host_us,
+                hevc: false, yuv444: false, hdr: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
             self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);

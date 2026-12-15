@@ -1,5 +1,5 @@
 ﻿#define MyAppName "Remote Control"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.8.0"
 #define MyAppPublisher "Remote Control"
 #define MyAppExeName "remote-control.exe"
 #define MyAppSourceExe "..\dist\remote-control-v" + MyAppVersion + "-windows-x64.exe"

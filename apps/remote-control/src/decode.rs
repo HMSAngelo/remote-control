@@ -16,7 +16,7 @@ use windows::{
                 D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, ID3D11Device,
                 ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
             },
-            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
         },
         Media::MediaFoundation::*,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -56,11 +56,16 @@ pub struct Decoder {
     mode: Mode,
     device: ID3D11Device,
     size: (u32, u32),
+    prefer_p010: bool,
     index: i64,
 }
 
 impl Decoder {
     pub fn new(device: &ID3D11Device, width: u32, height: u32, codec: Codec) -> Result<Decoder> {
+        Self::new_with_hdr(device, width, height, codec, false)
+    }
+
+    pub fn new_with_hdr(device: &ID3D11Device, width: u32, height: u32, codec: Codec, prefer_p010: bool) -> Result<Decoder> {
         mf::init_thread()?;
         unsafe {
             let mft = create_mft(codec)?;
@@ -76,6 +81,7 @@ impl Decoder {
                 mode: Mode::Hardware { _mgr: mgr },
                 device: device.clone(),
                 size: (width, height),
+                prefer_p010,
                 index: 0,
             };
             d.pick_output()?;
@@ -107,6 +113,7 @@ impl Decoder {
                 },
                 device: gpu.device.clone(),
                 size: (width, height),
+                prefer_p010: false,
                 index: 0,
             };
             d.pick_output()?;
@@ -161,13 +168,23 @@ impl Decoder {
             let software = self.is_software();
             let candidates: &[(GUID, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)] = if software {
                 &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12)]
+            } else if self.prefer_p010 {
+                &[
+                    (MFVideoFormat_P010, DXGI_FORMAT_P010),
+                    (MFVideoFormat_NV12, DXGI_FORMAT_NV12),
+                    (MFVideoFormat_AYUV, DXGI_FORMAT_AYUV),
+                ]
             } else {
-                &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12), (MFVideoFormat_AYUV, DXGI_FORMAT_AYUV)]
+                &[
+                    (MFVideoFormat_NV12, DXGI_FORMAT_NV12),
+                    (MFVideoFormat_P010, DXGI_FORMAT_P010),
+                    (MFVideoFormat_AYUV, DXGI_FORMAT_AYUV),
+                ]
             };
             let (t, format) = candidates
                 .iter()
                 .find_map(|(f, d)| types.iter().find(|t| mf::subtype(t) == Some(*f)).map(|t| (t, *d)))
-                .context("decoder has no NV12 or AYUV output")?;
+                .context("decoder has no NV12, P010, or AYUV output")?;
             if !software {
                 // Pictures the viewer's shader can read without a copy, where the
                 // graphics card allows it.

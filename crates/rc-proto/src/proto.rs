@@ -91,6 +91,7 @@ pub const FRAME_HDR: usize = 1 + 2 + 2 + 4;
 const F_KEY: u8 = 1;
 const F_HEVC: u8 = 2;
 const F_444: u8 = 4;
+const F_HDR: u8 = 8;
 
 /// Hello capability bits: what the viewer can decode besides H.264.
 pub const CAN_HEVC: u8 = 1;
@@ -121,6 +122,9 @@ pub const INFO_HOST_MAC: u8 = 32;
 /// Host accepts `T_GAMEPAD` QUIC unreliable datagrams and `Msg::GamepadStateSeq` (tag 96)
 /// for zero-HOL-blocking, sequence-ordered gamepad delivery.
 pub const INFO_GAMEPAD_DGRAM_SUPPORTED: u8 = 64;
+/// Host supports v1.8+ stream extensions (`Msg::AdaptiveBitrate` tag 98,
+/// `Msg::SetHdr` tag 99, `Msg::HdrState` tag 100, and `FrameHeader::hdr`).
+pub const INFO_STREAM_EXT_SUPPORTED: u8 = 128;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -244,6 +248,8 @@ pub struct Streaming {
     pub host_mac: bool,
     /// Host supports low-latency `T_GAMEPAD` datagrams + sequenced reliable backups.
     pub gamepad_dgram_supported: bool,
+    /// Host supports v1.8+ stream extensions (`AdaptiveBitrate`, `SetHdr`, `HdrState`).
+    pub stream_ext_supported: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -335,6 +341,8 @@ pub struct FrameHeader {
     pub hevc: bool,
     /// HEVC Main 4:4:4 (a new decoder for it).
     pub yuv444: bool,
+    /// 10-bit HDR10 (PQ ST.2084 / BT.2020, HEVC Main10 / P010).
+    pub hdr: bool,
     pub width: u16,
     pub height: u16,
     pub host_us: u32,
@@ -345,7 +353,8 @@ impl FrameHeader {
         let mut out = [0u8; FRAME_HDR];
         out[0] = if self.key { F_KEY } else { 0 }
             | if self.hevc { F_HEVC } else { 0 }
-            | if self.yuv444 { F_444 } else { 0 };
+            | if self.yuv444 { F_444 } else { 0 }
+            | if self.hdr { F_HDR } else { 0 };
         out[1..3].copy_from_slice(&self.width.to_be_bytes());
         out[3..5].copy_from_slice(&self.height.to_be_bytes());
         out[5..9].copy_from_slice(&self.host_us.to_be_bytes());
@@ -364,6 +373,7 @@ impl FrameHeader {
             key: b[0] & F_KEY != 0,
             hevc: b[0] & F_HEVC != 0,
             yuv444: b[0] & F_444 != 0,
+            hdr: b[0] & F_HDR != 0,
             width: u16::from_be_bytes([b[1], b[2]]),
             height: u16::from_be_bytes([b[3], b[4]]),
             host_us: u32::from_be_bytes([b[5], b[6], b[7], b[8]]),
@@ -683,6 +693,12 @@ pub enum Msg {
     GamepadDriverInstall,
     /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
     GamepadDriverStatus { status: u8, error: String },
+    /// Viewer -> host: smart/adaptive bitrate mode (`ADAPTIVE_*`). Only sent when `INFO_STREAM_EXT_SUPPORTED`.
+    AdaptiveBitrate { mode: u8 },
+    /// Viewer -> host: desired 10-bit HDR10 mode (`HDR_MODE_*`). Only sent when `INFO_STREAM_EXT_SUPPORTED`.
+    SetHdr { mode: u8 },
+    /// Host -> viewer: host display HDR availability and whether the active stream is 10-bit HDR10.
+    HdrState { host_hdr: bool, streaming_hdr: bool },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -722,6 +738,17 @@ pub const DISPLAY_EDGE_RIGHT: u8 = 0;
 pub const DISPLAY_EDGE_LEFT: u8 = 1;
 pub const DISPLAY_EDGE_TOP: u8 = 2;
 pub const DISPLAY_EDGE_BOTTOM: u8 = 3;
+
+/// Host-driven smart/adaptive bitrate modes (`Msg::AdaptiveBitrate`).
+pub const ADAPTIVE_BALANCED: u8 = 0;
+pub const ADAPTIVE_CONSERVATIVE: u8 = 1;
+pub const ADAPTIVE_AGGRESSIVE: u8 = 2;
+pub const ADAPTIVE_OFF: u8 = 3;
+
+/// End-to-end 10-bit HDR10 streaming modes (`Msg::SetHdr`).
+pub const HDR_MODE_OFF: u8 = 0;
+pub const HDR_MODE_AUTO: u8 = 1;
+pub const HDR_MODE_ON: u8 = 2;
 
 pub const GDRIVER_NOT_INSTALLED: u8 = 0;
 pub const GDRIVER_INSTALLING: u8 = 1;
@@ -1079,6 +1106,9 @@ impl Msg {
             Msg::GamepadRumble { .. } => 91,
             Msg::GamepadDriverInstall => 92,
             Msg::GamepadDriverStatus { .. } => 93,
+            Msg::AdaptiveBitrate { .. } => 98,
+            Msg::SetHdr { .. } => 99,
+            Msg::HdrState { .. } => 100,
         }
     }
 
@@ -1183,7 +1213,8 @@ impl Msg {
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
                 let gp_dgram = if s.gamepad_dgram_supported { INFO_GAMEPAD_DGRAM_SUPPORTED } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | gp_dgram);
+                let stream_ext = if s.stream_ext_supported { INFO_STREAM_EXT_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | gp_dgram | stream_ext);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1355,6 +1386,15 @@ impl Msg {
             Msg::GamepadDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
             }
+            Msg::AdaptiveBitrate { mode } => {
+                w.u8(*mode);
+            }
+            Msg::SetHdr { mode } => {
+                w.u8(*mode);
+            }
+            Msg::HdrState { host_hdr, streaming_hdr } => {
+                w.u8(*host_hdr as u8).u8(*streaming_hdr as u8);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1417,6 +1457,7 @@ impl Msg {
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
                     gamepad_dgram_supported: f & INFO_GAMEPAD_DGRAM_SUPPORTED != 0,
+                    stream_ext_supported: f & INFO_STREAM_EXT_SUPPORTED != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1599,6 +1640,9 @@ impl Msg {
             },
             92 => Msg::GamepadDriverInstall,
             93 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
+            98 => Msg::AdaptiveBitrate { mode: r.u8()? },
+            99 => Msg::SetHdr { mode: r.u8()? },
+            100 => Msg::HdrState { host_hdr: r.u8()? != 0, streaming_hdr: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1690,9 +1734,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, gamepad_dgram_supported: true } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, gamepad_dgram_supported: false } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, gamepad_dgram_supported: true, stream_ext_supported: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, gamepad_dgram_supported: false, stream_ext_supported: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1859,6 +1903,7 @@ mod tests {
                 multi_touch_supported: false,
                 host_mac,
                 gamepad_dgram_supported: false,
+                stream_ext_supported: false,
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -1899,21 +1944,21 @@ mod tests {
     fn detached_display_is_one_bit_in_the_existing_info_flags() {
         for can444 in [false, true] {
             for yuv444 in [false, true] {
-                let info = |detached_display_supported| Msg::Info {
+                let info = |detached_display_supported, stream_ext_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported },
                 };
-                let legacy = info(false).encode();
-                let mut upgraded = info(true).encode();
+                let legacy = info(false, false).encode();
+                let mut upgraded = info(true, false).encode();
                 let (legacy_flags, legacy_prefix) = legacy.split_last().unwrap();
                 let (new_flags, new_prefix) = upgraded.split_last_mut().unwrap();
                 assert_eq!(legacy_prefix, new_prefix);
                 assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
                 assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
-                assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
-                // Unknown future bits must not affect codec or capability reporting.
-                *new_flags |= 0x80;
-                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+                assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false, false));
+                // Setting stream extension bit must not affect codec or detached reporting.
+                *new_flags |= INFO_STREAM_EXT_SUPPORTED;
+                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true, true));
             }
         }
     }
@@ -2015,15 +2060,36 @@ mod tests {
 
     #[test]
     fn frame_header_round_trips() {
-        let h = FrameHeader { key: true, hevc: true, yuv444: true, width: 3840, height: 2160, host_us: 4_321 };
-        let bytes = h.to_bytes();
-        let mut v = Vec::new();
-        h.write(&mut v);
-        assert_eq!(v.as_slice(), &bytes);
-        assert_eq!(FrameHeader::parse(&bytes), Some((h, &[][..])));
-        v.push(9);
-        assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
-        assert!(FrameHeader::parse(&v[..4]).is_none());
+        for hdr in [false, true] {
+            let h = FrameHeader { key: true, hevc: true, yuv444: !hdr, hdr, width: 3840, height: 2160, host_us: 4_321 };
+            let bytes = h.to_bytes();
+            let mut v = Vec::new();
+            h.write(&mut v);
+            assert_eq!(v.as_slice(), &bytes);
+            assert_eq!(FrameHeader::parse(&bytes), Some((h, &[][..])));
+            v.push(9);
+            assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
+            assert!(FrameHeader::parse(&v[..4]).is_none());
+        }
+    }
+
+    #[test]
+    fn adaptive_bitrate_and_hdr_messages_round_trip() {
+        let msgs = [
+            Msg::AdaptiveBitrate { mode: ADAPTIVE_BALANCED },
+            Msg::AdaptiveBitrate { mode: ADAPTIVE_CONSERVATIVE },
+            Msg::AdaptiveBitrate { mode: ADAPTIVE_AGGRESSIVE },
+            Msg::AdaptiveBitrate { mode: ADAPTIVE_OFF },
+            Msg::SetHdr { mode: HDR_MODE_OFF },
+            Msg::SetHdr { mode: HDR_MODE_AUTO },
+            Msg::SetHdr { mode: HDR_MODE_ON },
+            Msg::HdrState { host_hdr: false, streaming_hdr: false },
+            Msg::HdrState { host_hdr: true, streaming_hdr: true },
+        ];
+        for m in msgs {
+            let wire = m.encode();
+            assert_eq!(Msg::decode(&wire[4..]).unwrap(), m);
+        }
     }
 
     #[test]

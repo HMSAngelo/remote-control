@@ -99,12 +99,15 @@ import androidx.compose.ui.unit.sp
 import com.rc.android.input.TouchpadRotation
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
+import com.rc.android.input.WinKeyRemap
+import com.rc.android.model.AdaptiveBitrateMode
 import com.rc.android.model.AudioState
 import com.rc.android.model.ExtendedDisplayEdge
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
+import com.rc.android.model.HdrMode
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.QualityPrefs
@@ -140,6 +143,8 @@ internal fun FullscreenControlCenterPopover(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetMoonlightShortcuts: (Boolean) -> Unit = {},
+    onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -234,6 +239,8 @@ internal fun FullscreenControlCenterPopover(
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         onSetTouchpadRotation = onSetTouchpadRotation,
                         onSetNaturalScroll = onSetNaturalScroll,
+                        onSetMoonlightShortcuts = onSetMoonlightShortcuts,
+                        onSetWinKeyRemap = onSetWinKeyRemap,
                         morphOrderCount = morphOrder.size,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
@@ -337,6 +344,8 @@ private fun ControlCenterRootPage(
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetMoonlightShortcuts: (Boolean) -> Unit = {},
+    onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     morphOrderCount: Int,
     onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
@@ -351,7 +360,10 @@ private fun ControlCenterRootPage(
         else -> "${state.quality.resPreset}p"
     }
     val fpsSummary = if (state.quality.fpsPreset == 0) s.fsAuto else "${state.quality.fpsPreset}fps"
-    val qualitySummary = "$resSummary · $fpsSummary"
+    val qualitySummary = buildString {
+        append("$resSummary · $fpsSummary")
+        if (state.streamingHdr) append(" · HDR10")
+    }
     val monitorCountSummary = if (s.isEn) "${state.monitors.size}" else "${state.monitors.size} 屏"
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -570,6 +582,52 @@ private fun ControlCenterRootPage(
             subtitle = if (s.isEn) "Two-finger scroll follows finger movement" else "双指滑动方向与页面内容一致",
             checked = state.naturalScroll,
             onCheckedChange = onSetNaturalScroll,
+        )
+
+        P2MenuSep()
+
+        P2ToggleRow(
+            title = if (s.isEn) "Moonlight Keyboard Shortcuts" else "Moonlight 键盘快捷键",
+            subtitle = if (s.isEn) {
+                "Home→Esc, Esc+1~0/-/=→F1~F12, Esc+Q→Menu, Screenshot→Win+Shift+S, Media→F5/F10/F11, Esc+W/Tab/D/E/L/R/S/X"
+            } else {
+                "键盘Home键映射Esc键，Esc+数字键/符号映射F1到F12，Esc+Q键映射串流菜单，安卓截图键映射Windows截图，安卓上一首/播放暂停/下一首分别映射到F5/F10/F11（另支持 Esc+W/Tab/D/E/L/R/S/X）"
+            },
+            checked = state.moonlightShortcuts,
+            onCheckedChange = onSetMoonlightShortcuts,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        P2SectionLabel(
+            if (s.isEn) "Physical Keyboard Win Key Mapping" else "物理键盘 Win 键映射（防止系统拦截）",
+        )
+        val winRemapOptions = remember(s) {
+            listOf(
+                WinKeyRemap.Default.ordinal to (if (s.isEn) "Default" else "默认"),
+                WinKeyRemap.RightAlt.ordinal to (if (s.isEn) "Right Alt" else "右 Alt"),
+                WinKeyRemap.CapsLock.ordinal to "Caps",
+                WinKeyRemap.RightCtrl.ordinal to (if (s.isEn) "Right Ctrl" else "右 Ctrl"),
+            )
+        }
+        P2SegmentedBar(
+            options = winRemapOptions,
+            selectedValue = state.winKeyRemap.ordinal,
+            compactText = true,
+            onSelect = { idx ->
+                val next = WinKeyRemap.entries.getOrElse(idx) { WinKeyRemap.Default }
+                onSetWinKeyRemap(next)
+            },
+            modifier = Modifier.padding(bottom = 2.dp),
+        )
+        Text(
+            text = if (s.isEn) {
+                "Tap for Start Menu or hold for Win+D / Win+E / Win+Shift+S chords."
+            } else {
+                "可单击打开开始菜单，或按住组合 Win+D / Win+E / Win+Shift+S 等快捷键"
+            },
+            color = Color(0x80EBEBF5),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            modifier = Modifier.padding(bottom = 4.dp),
         )
 
         P2MenuSep()
@@ -858,6 +916,21 @@ private fun ControlCenterQualityPage(
             150 to "150M",
         )
     }
+    val adaptiveOptions = remember(s) {
+        listOf(
+            AdaptiveBitrateMode.Balanced.ordinal to (if (s.isEn) "Balanced" else "均衡"),
+            AdaptiveBitrateMode.Conservative.ordinal to (if (s.isEn) "Stable" else "稳定"),
+            AdaptiveBitrateMode.Aggressive.ordinal to (if (s.isEn) "Quality" else "画质"),
+            AdaptiveBitrateMode.Off.ordinal to (if (s.isEn) "Fixed" else "关闭"),
+        )
+    }
+    val hdrOptions = remember(s) {
+        listOf(
+            HdrMode.Auto.ordinal to s.fsAuto,
+            HdrMode.On.ordinal to (if (s.isEn) "On" else "开启"),
+            HdrMode.Off.ordinal to (if (s.isEn) "Off" else "关闭"),
+        )
+    }
     val scaleOptions = remember(s) {
         listOf(
             VideoScaleMode.Fit.ordinal to s.fsScaleFit,
@@ -898,6 +971,53 @@ private fun ControlCenterQualityPage(
             selectedValue = q.mbpsPreset,
             compactText = true,
             onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+
+        P2SectionLabel(if (s.isEn) "Smart Bitrate" else "智能码率")
+        P2SegmentedBar(
+            options = adaptiveOptions,
+            selectedValue = q.adaptiveMode.ordinal,
+            compactText = true,
+            onSelect = { idx ->
+                val mode = AdaptiveBitrateMode.entries.getOrElse(idx) { AdaptiveBitrateMode.Balanced }
+                onUpdateQuality { it.copy(adaptiveMode = mode) }
+            },
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        Text(
+            text = if (s.isEn) {
+                "Auto-adjusts around baseline bitrate from loss/RTT on the host; min/max bounds follow the selected mode."
+            } else {
+                "根据丢包/延迟自动调节码率，优先由服务端决策。从基准码率开始动态调节，最低与最高范围由所选模式决定。"
+            },
+            color = Color(0x80EBEBF5),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+
+        val hdrStatusText = when {
+            state.streamingHdr -> if (s.isEn) "Active · 10-bit PQ BT.2020 HDR10" else "当前已启用 · 10-bit HDR10 直通输出"
+            q.hdrMode == HdrMode.Off -> if (s.isEn) "Disabled (SDR 8-bit)" else "已关闭（SDR 8-bit 输出）"
+            state.hostHdrAvailable -> if (s.isEn) "Host HDR detected · switching when supported" else "已检测到主机 HDR · 编码器支持时自动启用"
+            else -> if (s.isEn) "Host display is currently SDR" else "主机当前显示器为 SDR（开启 Windows HDR 后自动生效）"
+        }
+        P2SectionLabel(if (s.isEn) "HDR 10-bit" else "HDR 10-bit")
+        P2SegmentedBar(
+            options = hdrOptions,
+            selectedValue = q.hdrMode.ordinal,
+            onSelect = { idx ->
+                val mode = HdrMode.entries.getOrElse(idx) { HdrMode.Auto }
+                onUpdateQuality { it.copy(hdrMode = mode) }
+            },
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        Text(
+            text = hdrStatusText,
+            color = if (state.streamingHdr) Color(0xFF30D158) else Color(0x80EBEBF5),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
             modifier = Modifier.padding(bottom = 10.dp),
         )
 

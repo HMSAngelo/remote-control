@@ -11,6 +11,7 @@ enum Show {
 struct DecodedFrame {
     pic: Picture,
     size: (u32, u32),
+    hdr: bool,
     complete_at: Instant,
     host_us: u32,
     frame: u32,
@@ -18,8 +19,8 @@ struct DecodedFrame {
 
 #[cfg(windows)]
 /// Presents; `Show::Closed` when the window is already gone (closing), which is not an error.
-fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND) -> Result<Show> {
-    match pres.present(gpu, p, size) {
+fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hdr: bool, hwnd: HWND) -> Result<Show> {
+    match pres.present(gpu, p, size, hdr) {
         Ok(Some(())) => Ok(Show::Shown),
         Ok(None) => Ok(Show::Skipped),
         Err(_) if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() => Ok(Show::Closed),
@@ -90,7 +91,7 @@ fn decode_batch(
     sh: &Shared,
     gpu: &Gpu,
     pres: &mut Option<Presenter>,
-    dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
+    dec: &mut Option<(Decoder, (u32, u32), Codec, bool, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
@@ -102,7 +103,7 @@ fn decode_batch(
         // Frames from the old HEVC stream can arrive until the new Hello takes effect.
         if state.prefer_software && f.header.hevc { continue; }
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
-        if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
+        if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444 || d.4 != f.header.hdr) {
             if !f.header.key {
                 maybe_request_key(sh, last_key_req, Instant::now());
                 continue;
@@ -119,7 +120,7 @@ fn decode_batch(
             let created = if state.prefer_software {
                 Decoder::new_software(gpu, size.0, size.1, codec)
             } else {
-                match Decoder::new(&gpu.device, size.0, size.1, codec) {
+                match Decoder::new_with_hdr(&gpu.device, size.0, size.1, codec, f.header.hdr) {
                     Ok(d) => Ok(d),
                     Err(hw_err) => {
                         if let Some(reason) = gpu.device_removed_reason() {
@@ -143,7 +144,7 @@ fn decode_batch(
             match created {
                 Ok(d) => {
                     state.init_fails = 0;
-                    *dec = Some((d, size, codec, f.header.yuv444));
+                    *dec = Some((d, size, codec, f.header.yuv444, f.header.hdr));
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
                     }
@@ -175,7 +176,7 @@ fn decode_batch(
                 let mut rs = sh.render.lock().unwrap();
                 rs.decoded += 1;
                 rs.decode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                newest = Some(DecodedFrame { pic, size, complete_at: f.complete_at, host_us: f.header.host_us, frame: f.frame });
+                newest = Some(DecodedFrame { pic, size, hdr: f.header.hdr, complete_at: f.complete_at, host_us: f.header.host_us, frame: f.frame });
             }
             Ok(None) => {}
             Err(e) => {
@@ -229,8 +230,8 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
         dstate.prefer_software = true;
         dstate.use_warp = true;
     }
-    let mut dec: Option<(Decoder, (u32, u32), Codec, bool)> = None;
-    let mut last: Option<(Picture, (u32, u32))> = None;
+    let mut dec: Option<(Decoder, (u32, u32), Codec, bool, bool)> = None;
+    let mut last: Option<(Picture, (u32, u32), bool)> = None;
     let mut last_shown: Option<Instant> = None;
     let mut last_key_req: Option<Instant> = None;
     let mut pending_present = false;
@@ -322,7 +323,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
                 }
             }
         }
-        if let Some((p, s)) = &last
+        if let Some((p, s, _)) = &last
             && let Some(path) = sh.shot.lock().unwrap().take()
         {
             let _ = with_current_picture(detached, epoch, || {
@@ -381,12 +382,12 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
         let mut shown = false;
         if let Some(mut f) = newest {
             if minimized {
-                last = Some((f.pic, f.size));
+                last = Some((f.pic, f.size, f.hdr));
                 pending_present = true;
                 continue;
             }
             if !pres.as_mut().expect("present above").wait_ready(100) {
-                last = Some((f.pic, f.size));
+                last = Some((f.pic, f.size, f.hdr));
                 pending_present = true;
                 continue;
             }
@@ -410,7 +411,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
                 continue;
             }
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, f.hdr, hwnd)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
@@ -438,13 +439,13 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
                     continue;
                 }
             }
-            last = Some((f.pic, f.size));
+            last = Some((f.pic, f.size, f.hdr));
         } else if !minimized
-            && let Some((p, s)) = &last
+            && let Some((p, s, hdr)) = &last
             && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, p, *s, *hdr, hwnd)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {

@@ -26,6 +26,8 @@ import com.rc.android.audio.AudioPlayer
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
 import com.rc.android.input.TouchpadRotation
+import com.rc.android.input.WinKeyRemap
+import com.rc.android.model.AdaptiveBitrateMode
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
@@ -39,6 +41,7 @@ import com.rc.android.model.GDRIVER_UNKNOWN
 import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.GamepadState
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HdrMode
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
@@ -186,6 +189,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         val touchpadRotation = TouchpadRotation.fromPref(sp.getString("touchpad_rotation", null))
         val naturalScroll = sp.getBoolean("natural_scroll", false)
+        val moonlightShortcuts = sp.getBoolean("moonlight_shortcuts", true)
+        val winKeyRemap = WinKeyRemap.fromPref(sp.getString("win_key_remap", null))
         val extendedDisplayEdge = ExtendedDisplayEdge.fromPref(sp.getString("extended_display_edge", null))
         _ui.update {
             it.copy(
@@ -199,6 +204,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 fullscreenOrientation = fullscreenOrientation,
                 touchpadRotation = touchpadRotation,
                 naturalScroll = naturalScroll,
+                moonlightShortcuts = moonlightShortcuts,
+                winKeyRemap = winKeyRemap,
                 extendedDisplayEdge = extendedDisplayEdge,
             )
         }
@@ -562,6 +569,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(naturalScroll = enabled) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("natural_scroll", enabled)?.apply()
+    }
+
+    fun setMoonlightShortcuts(enabled: Boolean) {
+        _ui.update { it.copy(moonlightShortcuts = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("moonlight_shortcuts", enabled)?.apply()
+    }
+
+    fun setWinKeyRemap(remap: WinKeyRemap) {
+        _ui.update { it.copy(winKeyRemap = remap) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("win_key_remap", remap.prefValue)?.apply()
     }
 
     fun setExtendedDisplayEdge(edge: ExtendedDisplayEdge) {
@@ -1090,6 +1109,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                     next.resPreset != prev.resPreset ||
                         next.fpsPreset != prev.fpsPreset ||
                         next.mbpsPreset != prev.mbpsPreset ||
+                        next.adaptiveMode != prev.adaptiveMode ||
+                        next.hdrMode != prev.hdrMode ||
                         next.yuv444 != prev.yuv444 ||
                         next.relayOnly != prev.relayOnly
                     )
@@ -1099,6 +1120,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.relayOnly != prev.relayOnly) {
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
+        }
+        if (next.adaptiveMode != prev.adaptiveMode) {
+            sessionCtrlExecutor.execute { RcNative.nativeSetAdaptiveBitrate(next.adaptiveMode.wireValue) }
+        }
+        if (next.hdrMode != prev.hdrMode) {
+            sessionCtrlExecutor.execute { RcNative.nativeSetHdrMode(next.hdrMode.wireValue) }
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
@@ -1260,11 +1287,13 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendHostQualityNow() {
         synchronized(hostQualityLock) {
             val st = _ui.value
+            val q = st.quality
+            RcNative.nativeSetAdaptiveBitrate(q.adaptiveMode.wireValue)
+            RcNative.nativeSetHdrMode(if (st.layer == AppLayer.Hub) HdrMode.Off.wireValue else q.hdrMode.wireValue)
             if (st.layer == AppLayer.Hub) {
                 RcNative.nativeSetQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false)
                 return
             }
-            val q = st.quality
             val (fitW, fitH, shortSide) = when (q.resPreset) {
                 0 -> Triple(3840, 2160, 0) // 自动：默认原生清晰度（上限 4K），弱网时电脑自动降档
                 1 -> Triple(0, 0, 0)       // 原生：锁定原始分辨率不降档
@@ -1310,12 +1339,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         val rawRes = sp.getInt("${prefix}res", 0)
         val rawFps = sp.getInt("${prefix}fps", 0)
         val rawMbps = sp.getInt("${prefix}mbps", 0)
+        val rawAdaptive = AdaptiveBitrateMode.fromPref(sp.getString("${prefix}adaptive", null))
+        val rawHdr = HdrMode.fromPref(sp.getString("${prefix}hdr", null))
         val rawYuv444 = sp.getBoolean("${prefix}yuv444", false)
         val rawRelayOnly = sp.getBoolean("${prefix}relay_only", false)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144, 240)) rawFps else 0,
             mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80, 120, 150)) rawMbps else 0,
+            adaptiveMode = rawAdaptive,
+            hdrMode = rawHdr,
             yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
             scaleMode = scaleMode,
@@ -1329,6 +1362,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putInt("${prefix}res", q.resPreset)
             .putInt("${prefix}fps", q.fpsPreset)
             .putInt("${prefix}mbps", q.mbpsPreset)
+            .putString("${prefix}adaptive", q.adaptiveMode.prefValue)
+            .putString("${prefix}hdr", q.hdrMode.prefValue)
             .putBoolean("${prefix}yuv444", q.yuv444)
             .putBoolean("${prefix}relay_only", q.relayOnly)
             .apply()
@@ -1496,6 +1531,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendKey(keyScan, true)
         RcNative.nativeSendKey(keyScan, false)
         RcNative.nativeSendKey(modScan, false)
+    }
+
+    fun tapChord(scans: List<Int>) {
+        if (scans.isEmpty()) return
+        for (scan in scans) RcNative.nativeSendKey(scan, true)
+        for (scan in scans.asReversed()) RcNative.nativeSendKey(scan, false)
     }
 
     fun attachSurface(layer: AppLayer, surface: Surface) {
@@ -2078,19 +2119,34 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    override fun onHdrState(sessionToken: Long, hostHdr: Boolean, streamingHdr: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        _ui.update { st ->
+            if (sessionGen.get() != sessionToken) st
+            else st.copy(hostHdrAvailable = hostHdr, streamingHdr = streamingHdr)
+        }
+    }
+
     override fun onVideoFrame(
         sessionToken: Long,
         codec: Int,
         key: Boolean,
+        hdr: Boolean,
         width: Int,
         height: Int,
         hostUs: Long,
         data: ByteArray,
     ) {
         if (sessionGen.get() != sessionToken) return
+        if (_ui.value.streamingHdr != hdr) {
+            _ui.update { st ->
+                if (sessionGen.get() != sessionToken || st.streamingHdr == hdr) st
+                else st.copy(streamingHdr = hdr)
+            }
+        }
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
-        decoder.submitFrame(sessionToken, codec, key, width, height, data)
+        decoder.submitFrame(sessionToken, codec, key, hdr, width, height, data)
     }
 
     override fun onAudioState(sessionToken: Long, audioJson: String) {

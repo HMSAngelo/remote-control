@@ -40,7 +40,7 @@ use windows::Win32::{
             D3D11_USAGE_STAGING, ID3D11Texture2D,
         },
         Dxgi::{
-            Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+            Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC},
             DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
             DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
@@ -92,6 +92,16 @@ pub struct PipeShared {
     /// since the capture loop last started.
     pub quality: Mutex<Quality>,
     pub quality_changed: AtomicBool,
+    /// Viewer-selected smart/adaptive bitrate mode (`proto::ADAPTIVE_*`).
+    pub adaptive_mode: AtomicU8,
+    /// Viewer-selected 10-bit HDR10 mode (`proto::HDR_MODE_*`; default `HDR_MODE_OFF` until v1.8+ viewer sends `SetHdr`).
+    pub hdr_mode: AtomicU8,
+    /// True once the viewer sent a v1.8+ HDR/stream extension message and can receive `Msg::HdrState`.
+    pub viewer_hdr_ext: AtomicBool,
+    /// True when the active host display is in HDR (FP16 scRGB) mode.
+    pub host_hdr: AtomicBool,
+    /// True when the active video stream is 10-bit HDR10 (HEVC Main10 / P010 / PQ BT.2020).
+    pub streaming_hdr: AtomicBool,
     /// Optional lightweight capture FPS cap from `Msg::Throttle` (`0` = full
     /// chosen fps, `>0` = throttle pacing without rebuilding the encoder).
     pub throttle_fps: AtomicU8,
@@ -122,6 +132,11 @@ impl Default for PipeShared {
             no_display: AtomicBool::new(false),
             quality: Mutex::new(Quality::default()),
             quality_changed: AtomicBool::new(false),
+            adaptive_mode: AtomicU8::new(crate::proto::ADAPTIVE_BALANCED),
+            hdr_mode: AtomicU8::new(crate::proto::HDR_MODE_OFF),
+            viewer_hdr_ext: AtomicBool::new(false),
+            host_hdr: AtomicBool::new(false),
+            streaming_hdr: AtomicBool::new(false),
             throttle_fps: AtomicU8::new(0),
             viewer_away: AtomicBool::new(false),
             target_window: AtomicU64::new(0),
@@ -398,14 +413,24 @@ pub fn nv12_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
     yuv_texture(gpu, w, h, false)
 }
 
-/// The encoder's input picture: NV12, or AYUV for 4:4:4.
+/// The encoder's input picture: NV12, P010 (10-bit HDR10), or AYUV for 4:4:4.
 pub fn yuv_texture(gpu: &Gpu, w: u32, h: u32, yuv444: bool) -> Result<ID3D11Texture2D> {
+    yuv_texture_fmt(gpu, w, h, if yuv444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 })
+}
+
+pub fn yuv_texture_fmt(
+    gpu: &Gpu,
+    w: u32,
+    h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let yuv444 = format == DXGI_FORMAT_AYUV;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: if yuv444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 },
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32 | if yuv444 { crate::yuv444::AYUV_BIND } else { 0 },
@@ -744,6 +769,8 @@ struct RateQuirks {
     hevc_failures: u32,
     /// 4:4:4 failed: 4:2:0 for the rest of the session.
     no_444: bool,
+    /// 10-bit HEVC Main10 HDR10 failed on this encoder: fall back to SDR tonemapped NV12 for the session.
+    no_hdr10: bool,
     /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
     /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
     dxgi_no_fp16_for: Option<(Option<String>, String)>,
@@ -938,19 +965,25 @@ fn new_hw_encoder(
     quirks: &RateQuirks,
     bitrate: u32,
     yuv444: bool,
+    hdr: bool,
 ) -> Result<Encoder> {
-    let make = |codec| {
-        let opts = EncOptions { codec, yuv444, ..cfg.enc };
+    let make = |codec, hdr_flag| {
+        let opts = EncOptions { codec, yuv444, hdr: hdr_flag, ..cfg.enc };
         Encoder::new(&gpu.device, gpu.luid, w, h, fps, bitrate, opts)
     };
     if yuv444 {
-        let mut e = make(Codec::Hevc)?;
+        let mut e = make(Codec::Hevc, false)?;
+        e.rekeys_on_rate_change |= quirks.rekeys;
+        return Ok(e);
+    }
+    if hdr {
+        let mut e = make(Codec::Hevc, true)?;
         e.rekeys_on_rate_change |= quirks.rekeys;
         return Ok(e);
     }
     let hevc = cfg.hevc && !quirks.no_hevc;
     if let Some(name) = crate::encode::encoder_name(gpu.luid, Codec::Hevc).filter(|n| hevc && hevc_trusted(n)) {
-        match make(Codec::Hevc) {
+        match make(Codec::Hevc, false) {
             Ok(mut e) => {
                 e.rekeys_on_rate_change |= quirks.rekeys;
                 return Ok(e);
@@ -958,7 +991,7 @@ fn new_hw_encoder(
             Err(e) => log!("{name}: {e:#}; using H.264"),
         }
     }
-    let mut e = make(Codec::H264)?;
+    let mut e = make(Codec::H264, false)?;
     e.rekeys_on_rate_change |= quirks.rekeys;
     Ok(e)
 }
@@ -1039,10 +1072,11 @@ impl EncodeBridge {
         quirks: &RateQuirks,
         bitrate: u32,
         yuv444: bool,
+        hdr: bool,
     ) -> Result<Encoder> {
         match self {
-            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444),
-            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false),
+            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444, hdr),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false),
             EncodeBridge::Software { .. } => Encoder::new_software(w, h, fps, bitrate),
         }
     }
@@ -1135,13 +1169,19 @@ fn open_encoder_with_fallback(
     quirks: &RateQuirks,
     bitrate: u32,
     yuv444: bool,
+    hdr: bool,
 ) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
     if yuv444 {
-        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true, false)?;
         return Ok((enc, EncodeBridge::Direct, (w, h)));
     }
+    if hdr {
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, true)?;
+        let pic_size = enc.preferred_input_size().unwrap_or((w, h));
+        return Ok((enc, EncodeBridge::Direct, pic_size));
+    }
     if !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) {
-        match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
+        match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, false) {
             Ok(enc) => {
                 let pic_size = enc.preferred_input_size().unwrap_or((w, h));
                 return Ok((enc, EncodeBridge::Direct, pic_size));
@@ -1158,7 +1198,7 @@ fn open_encoder_with_fallback(
                 continue;
             }
         };
-        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false) {
+        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false) {
             Ok(e) => e,
             Err(e) => {
                 log!("fallback encoder on {} failed: {e:#}", alt_gpu.name);
@@ -1385,31 +1425,63 @@ fn stream(
     let full = picture_size(cw, ch, &quality, cfg.max_width);
     let refresh = crate::monitors::refresh_hz(&sh.monitors);
     let full_fps = stream_fps(&quality, &cfg, refresh);
-    let max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
+    let baseline_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
+    let hard_max_bps = cfg.max_bps.unwrap_or(200_000_000).max(baseline_bps);
     let ((w, h), fps) = auto.pick(quality, full, full_fps);
-    tx.configure(fps, max_bps as f64);
+    tx.configure(fps, baseline_bps as f64, hard_max_bps as f64);
+    let max_bps = hard_max_bps;
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut can444 = !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) && cfg.viewer444 && !quirks.no_hevc && !quirks.no_444 && cap.rotation == 0 && can_encode_444(gpu);
     let yuv444 = can444 && quality.yuv444;
+    let host_hdr = cap.fp16 && cap.hdr_info.hdr_enabled;
+    let hdr_mode = sh.hdr_mode.load(Ordering::Acquire);
+    let want_hdr = host_hdr
+        && hdr_mode != crate::proto::HDR_MODE_OFF
+        && !yuv444
+        && cfg.hevc
+        && !quirks.no_hevc
+        && !quirks.no_hdr10
+        && !gpu.is_warp
+        && !quirks.failed_encoders.contains(&gpu.luid)
+        && cap.rotation == 0
+        && crate::encode::encoder_name(gpu.luid, Codec::Hevc).is_some_and(|n| hevc_trusted(&n) && !n.contains("Intel"));
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
     let (mut enc, mut bridge, (pic_w, pic_h)) =
-        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
+        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444, want_hdr) {
             Err(e) if yuv444 => {
                 log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
                 quirks.no_444 = true;
                 return Ok(Next::Picture);
             }
+            Err(e) if want_hdr => {
+                log!("10-bit HDR10 HEVC encoder unavailable ({e:#}); falling back to SDR tonemapped NV12");
+                quirks.no_hdr10 = true;
+                return Ok(Next::Picture);
+            }
             r => r?,
         };
+    let streaming_hdr = enc.hdr;
+    sh.host_hdr.store(host_hdr, Ordering::Release);
+    sh.streaming_hdr.store(streaming_hdr, Ordering::Release);
+    if sh.viewer_hdr_ext.load(Ordering::Acquire) {
+        let _ = info.send(Msg::HdrState { host_hdr, streaming_hdr });
+    }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
         // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         can444 = false;
     }
     let setup_t0 = Instant::now();
+    let pic_fmt = if yuv444 {
+        DXGI_FORMAT_AYUV
+    } else if streaming_hdr {
+        DXGI_FORMAT_P010
+    } else {
+        DXGI_FORMAT_NV12
+    };
     let pics = (0..PIC_RING)
-        .map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444))
+        .map(|_| yuv_texture_fmt(gpu, pic_w, pic_h, pic_fmt))
         .collect::<Result<Vec<_>>>()?;
     let inv_sdr_white = cap.hdr_info.inv_sdr_white();
     let vp_in_cs = if cap.fp16 { vp::RGB_SCRGB } else { vp::RGB_FULL };
@@ -1451,6 +1523,11 @@ fn stream(
         });
         match nv12_res {
             Ok(c) => c,
+            Err(e) if streaming_hdr => {
+                log!("P010 HDR10 shader failed ({e:#}); falling back to SDR tonemapped NV12");
+                quirks.no_hdr10 = true;
+                return Ok(Next::Picture);
+            }
             Err(e) => {
                 log!("nv12 shader: {e:#}; falling back to VideoProcessor");
                 let vp = Vp::new(gpu, (cap.width, cap.height), (w, h), vp_in_cs, vp::YUV_709)?;
@@ -1469,19 +1546,21 @@ fn stream(
         Convert::Vp(vp, views)
     };
     log!("picture setup took {} ms", setup_t0.elapsed().as_millis());
-    let hdr_tag = if cap.fp16 {
-        format!(" [HDR FP16, SDR white {:.2}x]", cap.hdr_info.sdr_white_scale)
+    let hdr_tag = if streaming_hdr {
+        " [HDR10 P010 PQ/BT.2020]".to_string()
+    } else if cap.fp16 {
+        format!(" [HDR FP16 -> SDR tonemap, white {:.2}x]", cap.hdr_info.sdr_white_scale)
     } else {
         String::new()
     };
     log!(
-        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and {:.1} Mbps with {}{} ({quality:?})",
+        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and baseline {:.1} Mbps with {}{} ({quality:?})",
         cap.width,
         cap.height,
         gpu.name,
         cap.kind(),
-        if yuv444 { "4:4:4" } else { "4:2:0" },
-        max_bps as f64 / 1e6,
+        if yuv444 { "4:4:4" } else if streaming_hdr { "4:2:0 10-bit" } else { "4:2:0" },
+        baseline_bps as f64 / 1e6,
         enc.name,
         bridge.tag(),
     );
@@ -1489,7 +1568,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: baseline_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported: true },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {
@@ -1575,7 +1654,11 @@ fn stream(
                 due = None;
             }
         }
-        if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if throttle == 0
+            && frames > 0
+            && tx.adaptive_mode() != rc_stream::rate::AdaptiveMode::Off
+            && auto.step(tx.bitrate(), baseline_bps as f64, Instant::now())
+        {
             return Ok(Next::Picture);
         }
         // Service mode: do not count on the duplication to report a desktop
@@ -1779,7 +1862,7 @@ fn stream(
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444, enc.hdr)?;
                     no_output_since = None;
                     inflight = None;
                 } else if let Some(top) =
@@ -1792,7 +1875,7 @@ fn stream(
                     // rate. Room for twice the rate, so a climbing rate needs few of them.
                     let room = (rate as u64 * 2).min(max_bps as u64) as u32;
                     log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444, enc.hdr)?;
                     if room > rate {
                         enc.set_bitrate(rate);
                     }
@@ -1934,6 +2017,11 @@ fn stream(
                 quirks.no_444 = true;
                 return Ok(Next::Picture);
             }
+            Err(err) if enc.hdr => {
+                log!("10-bit HDR10 encoder failed ({err:#}); falling back to SDR NV12");
+                quirks.no_hdr10 = true;
+                return Ok(Next::Picture);
+            }
             Err(err) if enc.format == Codec::Hevc => {
                 quirks.hevc_failures += 1;
                 if frames != 0 && quirks.hevc_failures < HEVC_TRIES {
@@ -1949,7 +2037,7 @@ fn stream(
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
                 drop(enc);
-                enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false) {
+                enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false, false) {
                     Err(e) if frames == 0 && bridge.reject_first(gpu, &mut quirks.failed_encoders) => {
                         log!("same-adapter H.264 initialization failed ({e:#}); trying the next encoder");
                         return Ok(Next::Picture);
@@ -1985,7 +2073,7 @@ fn stream(
                 inflight = None;
                 tried = true;
                 let prev_bitrate = enc.bitrate;
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444, enc.hdr)?;
                 if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                     return Ok(Next::Picture);
                 }
@@ -2034,7 +2122,7 @@ fn stream(
             last_refine_bytes = 0;
         }
         let hevc = enc.format == Codec::Hevc;
-        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
+        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, hdr: enc.hdr, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
         if recovery.deadline.is_some() && sh.output.permits(generation) && !tx.is_paused() {
             *recovery = Recovery::default();
@@ -2134,7 +2222,7 @@ mod tests {
         }
         for size in [(320,192), (192,320)] {
             let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false)?;
             assert!(matches!(bridge, EncodeBridge::Software { .. }));
             assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
         }
@@ -2151,7 +2239,7 @@ mod tests {
         let mut quirks = RateQuirks::default();
         loop {
             let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false)?;
             if matches!(bridge, EncodeBridge::Software { .. }) {
                 anyhow::ensure!(!quirks.failed_encoders.is_empty(), "hardware adapters present but no H.264 bridge opened");
                 assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;

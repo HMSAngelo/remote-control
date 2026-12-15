@@ -1854,6 +1854,18 @@ impl Engine {
         }
     }
 
+    pub fn set_adaptive_bitrate(&self, mode: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::AdaptiveBitrate { mode });
+        }
+    }
+
+    pub fn set_hdr_mode(&self, mode: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetHdr { mode });
+        }
+    }
+
     pub fn send_mouse_move(&self, x: u16, y: u16) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseMove { x, y });

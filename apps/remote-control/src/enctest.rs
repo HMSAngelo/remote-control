@@ -392,6 +392,7 @@ pub fn run(a: EncTestArgs) -> Result<()> {
         layers_hint: !a.no_layers_hint,
         scenario_hint: !a.no_scenario_hint,
         yuv444: false,
+        hdr: false,
         allow_untrusted_hevc: true,
     };
     let mut enc = Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, max, opts, &a.settings)?;
@@ -705,6 +706,7 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
             layers_hint: !a.no_layers_hint,
             scenario_hint: !a.no_scenario_hint,
             yuv444,
+            hdr: false,
             allow_untrusted_hevc: true,
         };
         let mut enc = Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, (a.mbps * 1e6) as u32, opts, &a.settings)?;
