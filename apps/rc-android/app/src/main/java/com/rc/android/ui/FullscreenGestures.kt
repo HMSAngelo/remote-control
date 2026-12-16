@@ -87,8 +87,15 @@ internal fun Modifier.externalMousePointerInput(
 ): Modifier = this.pointerInput(externalMouseState) {
     awaitPointerEventScope {
         var lastRawMousePos: Offset? = null
+        var twoFingerSwipeActive = false
+        var lastSwipePos: Offset? = null
+        var swipeAccumX = 0f
+        var swipeAccumY = 0f
+        var pinchActive = false
+
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Initial)
+            val meta = externalMouseState.currentMotionMeta
             // Forward S Pen / stylus hover (phase 0) with live tilt & barrel button state.
             val stylusHover = event.changes.firstOrNull {
                 (it.type == PointerType.Stylus || it.type == PointerType.Eraser) && !it.pressed
@@ -102,22 +109,123 @@ internal fun Modifier.externalMousePointerInput(
                 }
                 continue
             }
-            val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+            val mouseChange = event.changes.firstOrNull { change ->
+                externalMouseState.isCurrentPointerExternal(
+                    isMouseToolType = change.type == PointerType.Mouse,
+                    isStylusOrEraser = change.type == PointerType.Stylus || change.type == PointerType.Eraser,
+                )
+            } ?: continue
             // Ordinary events still belong to this handler until the OS grants capture.
             if (gameMouse?.granted == true) {
                 lastRawMousePos = null
+                twoFingerSwipeActive = false
+                lastSwipePos = null
+                pinchActive = false
                 continue
             }
             val now = SystemClock.uptimeMillis()
             val st = bridge.currentState()
             val uncapturedRotDeg = TouchpadTransform.resolveUncapturedRotationDegrees(st.touchpadRotation)
-            val buttons = ExternalMouseButtons.fromFlags(
+
+            // Android 14+ (One UI 6.1+) hardware touchpad two-finger scroll arrives as
+            // ACTION_DOWN/MOVE/UP with SOURCE_MOUSE + TOOL_TYPE_FINGER + CLASSIFICATION_TWO_FINGER_SWIPE.
+            // Convert directly into Windows wheel events without pressing any mouse button.
+            if (meta.isTwoFingerSwipe || twoFingerSwipeActive) {
+                when (event.type) {
+                    PointerEventType.Press -> {
+                        twoFingerSwipeActive = true
+                        lastSwipePos = mouseChange.position
+                        swipeAccumX = 0f
+                        swipeAccumY = 0f
+                        event.changes.forEach { it.consume() }
+                    }
+                    PointerEventType.Move -> {
+                        event.changes.forEach { it.consume() }
+                        val prev = lastSwipePos
+                        lastSwipePos = mouseChange.position
+                        val (fingerDx, fingerDy) = if (meta.gestureScrollX != 0f || meta.gestureScrollY != 0f) {
+                            -meta.gestureScrollX to -meta.gestureScrollY
+                        } else if (prev != null) {
+                            (mouseChange.position.x - prev.x) to (mouseChange.position.y - prev.y)
+                        } else {
+                            0f to 0f
+                        }
+                        if (fingerDx != 0f || fingerDy != 0f) {
+                            val (uH, uV) = TouchpadTransform.twoFingerSwipePixelsToWheelUnits(
+                                fingerDxPx = fingerDx,
+                                fingerDyPx = fingerDy,
+                                density = bridge.density.density,
+                                degrees = uncapturedRotDeg,
+                                naturalScroll = st.naturalScroll,
+                            )
+                            swipeAccumX += uH
+                            swipeAccumY += uV
+                            if (abs(swipeAccumY) >= 20f) {
+                                val step = swipeAccumY.toInt()
+                                swipeAccumY -= step.toFloat()
+                                bridge.onWheel(step, false)
+                            }
+                            if (abs(swipeAccumX) >= 20f) {
+                                val step = swipeAccumX.toInt()
+                                swipeAccumX -= step.toFloat()
+                                bridge.onWheel(step, true)
+                            }
+                        }
+                    }
+                    PointerEventType.Release, PointerEventType.Exit -> {
+                        event.changes.forEach { it.consume() }
+                        twoFingerSwipeActive = false
+                        lastSwipePos = null
+                        swipeAccumX = 0f
+                        swipeAccumY = 0f
+                    }
+                    else -> event.changes.forEach { it.consume() }
+                }
+                continue
+            }
+
+            // Android 14+ hardware touchpad two-finger pinch gesture -> local canvas zoom (never left-click).
+            if (meta.isPinch || pinchActive) {
+                when (event.type) {
+                    PointerEventType.Press -> {
+                        pinchActive = true
+                        event.changes.forEach { it.consume() }
+                    }
+                    PointerEventType.Move -> {
+                        event.changes.forEach { it.consume() }
+                        val factor = meta.pinchScaleFactor
+                        if (factor.isFinite() && factor != 1f && factor in 0.5f..2.0f) {
+                            bridge.applyLocalPinchPan(
+                                mouseChange.position,
+                                mouseChange.position,
+                                100f * factor,
+                                100f,
+                                false,
+                            )
+                        }
+                    }
+                    PointerEventType.Release, PointerEventType.Exit -> {
+                        event.changes.forEach { it.consume() }
+                        pinchActive = false
+                    }
+                    else -> event.changes.forEach { it.consume() }
+                }
+                continue
+            }
+
+            val composeButtons = ExternalMouseButtons.fromFlags(
                 primary = event.buttons.isPrimaryPressed,
                 secondary = event.buttons.isSecondaryPressed,
                 tertiary = event.buttons.isTertiaryPressed,
                 back = event.buttons.isBackPressed,
                 forward = event.buttons.isForwardPressed,
             )
+            val buttons = if (meta.isExternalPointer) {
+                val raw = ExternalMouseButtons.fromAndroidMask(meta.rawButtonMask)
+                if (raw.isNotEmpty()) raw else composeButtons
+            } else {
+                composeButtons
+            }
 
             fun moveMouseTo(pos: Offset) {
                 if (uncapturedRotDeg == 0) {
@@ -204,7 +312,12 @@ internal fun Modifier.externalMousePointerInput(
                 PointerEventType.Release -> {
                     event.changes.forEach { it.consume() }
                     moveMouseTo(mouseChange.position)
-                    val stillPressed = event.changes.any { it.type == PointerType.Mouse && it.pressed }
+                    val stillPressed = event.changes.any { change ->
+                        externalMouseState.isCurrentPointerExternal(
+                            isMouseToolType = change.type == PointerType.Mouse,
+                            isStylusOrEraser = change.type == PointerType.Stylus || change.type == PointerType.Eraser,
+                        ) && change.pressed
+                    }
                     externalMouseState.onRelease(
                         stillPressed = stillPressed,
                         buttons = buttons,
@@ -225,6 +338,7 @@ internal fun Modifier.externalMousePointerInput(
 internal fun Modifier.trackpadGestureInput(
     allowDirectMultiTouch: Boolean,
     bridge: FullscreenGestureBridge,
+    externalMouseState: ExternalMouseState? = null,
 ): Modifier = this.pointerInput(allowDirectMultiTouch) {
     val touchSlop = viewConfiguration.touchSlop
     val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
@@ -391,7 +505,11 @@ internal fun Modifier.trackpadGestureInput(
         awaitEachGesture {
             val firstDown = awaitFirstDown(requireUnconsumed = false)
             val st = bridge.currentState()
-            if (firstDown.type == PointerType.Mouse || (allowDirectMultiTouch && firstDown.type == PointerType.Touch &&
+            val isExternal = externalMouseState?.isCurrentPointerExternal(
+                isMouseToolType = firstDown.type == PointerType.Mouse,
+                isStylusOrEraser = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser,
+            ) ?: (firstDown.type == PointerType.Mouse)
+            if (isExternal || firstDown.isConsumed || (allowDirectMultiTouch && firstDown.type == PointerType.Touch &&
                 st.nativeMultiTouch && st.hostSupportsMultiTouch && st.touchMode == TouchMode.Direct &&
                 st.sessionPhase == SessionPhase.Connected && !bridge.currentMenuExpanded())) {
                 return@awaitEachGesture

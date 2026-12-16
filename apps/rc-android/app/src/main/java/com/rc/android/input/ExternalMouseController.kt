@@ -40,7 +40,39 @@ object ExternalMouseButtons {
         if (forward) result.add(HOST_X2)
         return result
     }
+
+    /** Converts Android `MotionEvent.BUTTON_*` bitmasks (1=PRIMARY, 2=SECONDARY, 4=TERTIARY, 8=BACK, 16=FORWARD). */
+    fun fromAndroidMask(mask: Int): Set<Int> = fromFlags(
+        primary = (mask and 1) != 0,
+        secondary = (mask and 2) != 0,
+        tertiary = (mask and 4) != 0,
+        back = (mask and 8) != 0,
+        forward = (mask and 16) != 0,
+    )
 }
+
+/**
+ * Synchronous snapshot of the live Android `MotionEvent` recorded in `Activity.dispatchTouchEvent`
+ * and `Activity.dispatchGenericMotionEvent` right before Jetpack Compose dispatches it.
+ *
+ * Necessary because Android 14+ `TouchpadInputMapper` (e.g. Samsung Galaxy Tab S8+ Book Cover
+ * POGO Trackpad on One UI 6.1) emits `SOURCE_MOUSE` events with `TOOL_TYPE_FINGER`, which
+ * Jetpack Compose's `MotionEventAdapter` maps to `PointerType.Touch` instead of `PointerType.Mouse`,
+ * and also emits touchpad two-finger scroll/pinch via `CLASSIFICATION_TWO_FINGER_SWIPE` /
+ * `CLASSIFICATION_PINCH`.
+ */
+data class ExternalPointerMotionMeta(
+    val isExternalPointer: Boolean = false,
+    val isRawTouchpad: Boolean = false,
+    val isTwoFingerSwipe: Boolean = false,
+    val isPinch: Boolean = false,
+    val rawButtonMask: Int = 0,
+    val gestureScrollX: Float = 0f,
+    val gestureScrollY: Float = 0f,
+    val pinchScaleFactor: Float = 1f,
+    val actionMasked: Int = 0,
+    val eventTimeMs: Long = 0L,
+)
 
 class ExternalMouseState(
     private val backKeyDedupWindowMs: Long = 300L,
@@ -50,6 +82,63 @@ class ExternalMouseState(
     private var lastForwardMotionMs: Long = Long.MIN_VALUE / 4
     private var syntheticRightKeyDown: Boolean = false
     private var syntheticForwardKeyDown: Boolean = false
+
+    @Volatile
+    var currentMotionMeta: ExternalPointerMotionMeta = ExternalPointerMotionMeta()
+        private set
+
+    fun updateMotionMeta(meta: ExternalPointerMotionMeta) {
+        currentMotionMeta = meta
+    }
+
+    fun clearMotionMeta() {
+        currentMotionMeta = ExternalPointerMotionMeta()
+    }
+
+    /**
+     * True when the currently dispatched Compose pointer change comes from a hardware mouse or
+     * external/POGO touchpad — including Android 14+ touchpads reporting `SOURCE_MOUSE` with
+     * `TOOL_TYPE_FINGER` (which Compose labels `PointerType.Touch`). Never matches stylus/eraser.
+     */
+    fun isCurrentPointerExternal(isMouseToolType: Boolean, isStylusOrEraser: Boolean): Boolean {
+        if (isStylusOrEraser) return false
+        return isMouseToolType || currentMotionMeta.isExternalPointer
+    }
+
+    /**
+     * Idempotently applies `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE`, which
+     * `AndroidComposeView.dispatchGenericMotionEvent` does not forward to `pointerInput`.
+     * If `ACTION_DOWN`/`ACTION_UP` already synchronized the same button set, `syncButtons` emits
+     * zero duplicate wire packets; if an OEM touchpad emits button-only right-clicks, this ensures
+     * Windows receives them immediately.
+     */
+    fun syncActionButton(
+        actionButtonMask: Int,
+        pressed: Boolean,
+        fullButtonMask: Int,
+        nowMs: Long,
+        sendMouseButton: (Int, Boolean) -> Unit,
+    ) {
+        val actionSet = ExternalMouseButtons.fromAndroidMask(actionButtonMask)
+        val fullSet = ExternalMouseButtons.fromAndroidMask(fullButtonMask)
+        if (ExternalMouseButtons.HOST_RIGHT in actionSet || ExternalMouseButtons.HOST_X1 in actionSet ||
+            ExternalMouseButtons.HOST_RIGHT in fullSet || ExternalMouseButtons.HOST_X1 in fullSet
+        ) {
+            lastSecondaryOrBackMotionMs = nowMs
+        }
+        if (ExternalMouseButtons.HOST_X2 in actionSet || ExternalMouseButtons.HOST_X2 in fullSet) {
+            lastForwardMotionMs = nowMs
+        }
+        if (pressed) {
+            val target = if (fullSet.isNotEmpty()) fullSet + actionSet else heldButtons + actionSet
+            if (target.isNotEmpty()) {
+                syncButtons(target, sendMouseButton)
+            }
+        } else {
+            val target = if (fullButtonMask == 0) emptySet() else fullSet - actionSet
+            syncButtons(target, sendMouseButton)
+        }
+    }
 
     fun currentHeldButtons(): Set<Int> = heldButtons.toSet()
 
@@ -200,6 +289,7 @@ class ExternalMouseState(
     }
 
     fun releaseAll(sendMouseButton: (Int, Boolean) -> Unit) {
+        clearMotionMeta()
         if (heldButtons.isNotEmpty()) {
             syncButtons(emptySet(), sendMouseButton)
         }

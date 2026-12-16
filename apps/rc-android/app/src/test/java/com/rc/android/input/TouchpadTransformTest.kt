@@ -75,4 +75,41 @@ class TouchpadTransformTest {
         // Leaning down (pi) -> tiltX = 0, tiltY = +30
         assertEquals(0 to 30, TouchpadTransform.stylusTiltDegrees(tilt30, PI.toFloat()))
     }
+
+    @Test
+    fun twoFingerSwipePixelsMapToExpectedWheelUnitsAndNaturalScroll() {
+        // Swiping fingers DOWN (+20 px at density 2.0 = +10 dp -> 45 wheel units):
+        // Classic (naturalScroll=false) -> wheel DOWN (-45)
+        val (hClassic, vClassic) = TouchpadTransform.twoFingerSwipePixelsToWheelUnits(
+            fingerDxPx = 0f,
+            fingerDyPx = 20f,
+            density = 2f,
+            degrees = 0,
+            naturalScroll = false,
+        )
+        assertEquals(0f, hClassic, 1e-4f)
+        assertEquals(-45f, vClassic, 1e-4f)
+
+        // Natural scroll (naturalScroll=true) -> content follows fingers DOWN -> wheel UP (+45)
+        val (hNat, vNat) = TouchpadTransform.twoFingerSwipePixelsToWheelUnits(
+            fingerDxPx = 0f,
+            fingerDyPx = 20f,
+            density = 2f,
+            degrees = 0,
+            naturalScroll = true,
+        )
+        assertEquals(0f, hNat, 1e-4f)
+        assertEquals(45f, vNat, 1e-4f)
+
+        // 90 deg rotation turns downward swipe into horizontal wheel scroll
+        val (h90, v90) = TouchpadTransform.twoFingerSwipePixelsToWheelUnits(
+            fingerDxPx = 0f,
+            fingerDyPx = 20f,
+            density = 2f,
+            degrees = 90,
+            naturalScroll = false,
+        )
+        assertEquals(-45f, h90, 1e-4f)
+        assertEquals(0f, v90, 1e-4f)
+    }
 }

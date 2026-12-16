@@ -286,4 +286,54 @@ class ExternalMouseControllerTest {
             policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),
         )
     }
+
+    @Test
+    fun android14TouchpadFingerToolTypeIsRecognizedWhileStylusAndTouchscreenAreExcluded() {
+        val state = ExternalMouseState()
+        // Real touchscreen finger: neither mouse tool type nor external pointer meta
+        state.updateMotionMeta(ExternalPointerMotionMeta(isExternalPointer = false))
+        assertEquals(false, state.isCurrentPointerExternal(isMouseToolType = false, isStylusOrEraser = false))
+
+        // Samsung Tab S8+ / Android 14 TouchpadInputMapper: SOURCE_MOUSE + TOOL_TYPE_FINGER
+        state.updateMotionMeta(ExternalPointerMotionMeta(isExternalPointer = true, rawButtonMask = 2))
+        assertTrue(state.isCurrentPointerExternal(isMouseToolType = false, isStylusOrEraser = false))
+        // Stylus / eraser is never hijacked as an external mouse even if meta lingers
+        assertEquals(false, state.isCurrentPointerExternal(isMouseToolType = false, isStylusOrEraser = true))
+
+        // Classic mouse tool type always matches even without prior meta
+        state.clearMotionMeta()
+        assertTrue(state.isCurrentPointerExternal(isMouseToolType = true, isStylusOrEraser = false))
+    }
+
+    @Test
+    fun actionButtonSyncDeliversButtonOnlyRightClickAndDeduplicatesAfterActionDown() {
+        val state = ExternalMouseState()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val send: (Int, Boolean) -> Unit = { b, d -> events += b to d }
+
+        // Case 1: Button-only right-click (ACTION_BUTTON_PRESS / RELEASE without ACTION_DOWN / UP)
+        state.syncActionButton(actionButtonMask = 2, pressed = true, fullButtonMask = 2, nowMs = 1000L, sendMouseButton = send)
+        state.syncActionButton(actionButtonMask = 2, pressed = false, fullButtonMask = 0, nowMs = 1030L, sendMouseButton = send)
+        assertEquals(
+            listOf(
+                ExternalMouseButtons.HOST_RIGHT to true,
+                ExternalMouseButtons.HOST_RIGHT to false,
+            ),
+            events,
+        )
+
+        // Case 2: ACTION_DOWN already pressed right button, then ACTION_BUTTON_PRESS arrives -> zero duplicate!
+        events.clear()
+        state.onPress(setOf(ExternalMouseButtons.HOST_RIGHT), nowMs = 2000L, sendMouseButton = send)
+        state.syncActionButton(actionButtonMask = 2, pressed = true, fullButtonMask = 2, nowMs = 2001L, sendMouseButton = send)
+        state.onRelease(stillPressed = false, buttons = emptySet(), nowMs = 2020L, sendMouseButton = send)
+        state.syncActionButton(actionButtonMask = 2, pressed = false, fullButtonMask = 0, nowMs = 2021L, sendMouseButton = send)
+        assertEquals(
+            listOf(
+                ExternalMouseButtons.HOST_RIGHT to true,
+                ExternalMouseButtons.HOST_RIGHT to false,
+            ),
+            events,
+        )
+    }
 }

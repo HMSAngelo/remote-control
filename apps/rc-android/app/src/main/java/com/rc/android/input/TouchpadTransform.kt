@@ -108,6 +108,28 @@ object TouchpadTransform {
     }
 
     /**
+     * Converts Android 14+ touchpad two-finger swipe pixel deltas `(fingerDx, fingerDy)` (screen
+     * space: +X right, +Y down) into Windows wheel units `(horizUnits, vertUnits)` where positive
+     * `vertUnits` scrolls UP (wheel forward) and positive `horizUnits` scrolls RIGHT.
+     *
+     * When [naturalScroll] is true, content follows finger direction (swiping down pulls content
+     * down = wheel UP `+`; swiping right pulls content right = wheel LEFT `-`).
+     */
+    fun twoFingerSwipePixelsToWheelUnits(
+        fingerDxPx: Float,
+        fingerDyPx: Float,
+        density: Float,
+        degrees: Int,
+        naturalScroll: Boolean,
+    ): Pair<Float, Float> {
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val unitsPerDp = 4.5f
+        val baseH = (fingerDxPx / safeDensity) * unitsPerDp
+        val baseV = (-fingerDyPx / safeDensity) * unitsPerDp
+        return transformScroll(baseH, baseV, degrees, naturalScroll)
+    }
+
+    /**
      * Converts Android `AXIS_TILT` (radians, `0..pi/2`) and `AXIS_ORIENTATION` (radians, `0` = up,
      * `+pi/2` = right, `±pi` = down) into Windows `POINTER_PEN_INFO` `(tiltX, tiltY)` in `-90..90`.
      */
@@ -128,16 +150,49 @@ object TouchpadTransform {
         if (dev == null || dev.isVirtual || dev.id <= 0) return false
         return dev.supportsSource(InputDevice.SOURCE_MOUSE) ||
             dev.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
-            dev.supportsSource(InputDevice.SOURCE_TOUCHPAD)
+            dev.supportsSource(InputDevice.SOURCE_TOUCHPAD) ||
+            dev.supportsSource(InputDevice.SOURCE_TRACKBALL)
     }
 
-    fun isExternalPointerEvent(ev: MotionEvent): Boolean =
-        ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
+    fun isExternalPointerEvent(ev: MotionEvent): Boolean {
+        val tool = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+            return false
+        }
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
             ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
-            ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+            ev.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
+            ev.isFromSource(InputDevice.SOURCE_TRACKBALL) ||
+            tool == MotionEvent.TOOL_TYPE_MOUSE
+        ) {
+            return true
+        }
+        val act = ev.actionMasked
+        if (act == MotionEvent.ACTION_HOVER_ENTER ||
+            act == MotionEvent.ACTION_HOVER_MOVE ||
+            act == MotionEvent.ACTION_HOVER_EXIT ||
+            act == MotionEvent.ACTION_SCROLL ||
+            act == MotionEvent.ACTION_BUTTON_PRESS ||
+            act == MotionEvent.ACTION_BUTTON_RELEASE ||
+            ev.buttonState != 0
+        ) {
+            return true
+        }
+        return isExternalPointerDevice(ev.device)
+    }
+
+    /**
+     * True for raw non-pointer `SOURCE_TOUCHPAD` events whose `(x, y)` coordinates are in hardware
+     * touchpad sensor space rather than screen pixel space (not accompanied by `SOURCE_MOUSE`).
+     */
+    fun isRawTouchpadEvent(ev: MotionEvent): Boolean =
+        ev.isFromSource(InputDevice.SOURCE_TOUCHPAD) &&
+            !ev.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            !ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
 
     fun isExternalPointerKeyEvent(ev: KeyEvent): Boolean =
         ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
             ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
-            ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+            ev.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
+            ev.isFromSource(InputDevice.SOURCE_TRACKBALL)
 }

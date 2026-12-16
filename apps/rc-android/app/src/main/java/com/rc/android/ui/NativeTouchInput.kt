@@ -33,6 +33,7 @@ internal class NativeTouchInput(
         if (action == MotionEvent.ACTION_DOWN) {
             cancel()
             tracking = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                !com.rc.android.input.TouchpadTransform.isExternalPointerEvent(event) &&
                 event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
         }
         if (!tracking) return false

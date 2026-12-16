@@ -1143,6 +1143,7 @@ fun FullscreenScreen(
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
                         bridge = gestureBridge,
+                        externalMouseState = externalMouseState,
                     ),
             )
             FullscreenCursorOverlay(

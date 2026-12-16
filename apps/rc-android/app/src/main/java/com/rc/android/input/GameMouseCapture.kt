@@ -223,6 +223,16 @@ class GameMouseCapture(private val vm: RcViewModel) {
                 val buttons = ExternalMouseButtons.fromFlags(has(MotionEvent.BUTTON_PRIMARY),
                     has(MotionEvent.BUTTON_SECONDARY), has(MotionEvent.BUTTON_TERTIARY),
                     has(MotionEvent.BUTTON_BACK), has(MotionEvent.BUTTON_FORWARD))
+                // On captured SOURCE_TOUCHPAD, ACTION_DOWN/UP with buttonState == 0 simply means
+                // placing/lifting a finger on the pad to move the cursor — not pressing Left Click.
+                val isButtonEvent = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+                    e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+                if (touchpad && !relative && !isButtonEvent && buttons.isEmpty()) {
+                    if (e.actionMasked == MotionEvent.ACTION_UP && vm.externalMouseState.currentHeldButtons().isNotEmpty()) {
+                        vm.externalMouseState.onRelease(false, emptySet(), e.eventTime, vm::sendMouseButton)
+                    }
+                    return true
+                }
                 if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
                     vm.externalMouseState.onPress(buttons, e.eventTime, vm::sendMouseButton)
                 else vm.externalMouseState.onRelease(buttons.isNotEmpty(), buttons, e.eventTime, vm::sendMouseButton)

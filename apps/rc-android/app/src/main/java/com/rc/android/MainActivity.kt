@@ -74,6 +74,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.rc.android.input.ExternalMouseButtons
+import com.rc.android.input.ExternalPointerMotionMeta
 import com.rc.android.input.GameMouseCapture
 import com.rc.android.input.KeyMapperAction
 import com.rc.android.input.KeyboardShortcutConfig
@@ -105,6 +107,9 @@ class MainActivity : ComponentActivity() {
     private val gameMouse by lazy { GameMouseCapture(vm) }
     private val physicalKeyboard = PhysicalKeyboardMapper()
     private var toggleFullscreenMenu: (() -> Unit)? = null
+    private var isFullscreenMenuOpen: () -> Boolean = { false }
+    private var rawTouchpadLastX = Float.NaN
+    private var rawTouchpadLastY = Float.NaN
     private var localEscapeDownTime = -1L
     private var lostWindowFocus = false
     private val notificationPermission =
@@ -172,8 +177,10 @@ class MainActivity : ComponentActivity() {
                     if (next) gameMouse.release()
                     fullscreenMenuOpen = next
                 }
+                isFullscreenMenuOpen = { fullscreenMenuOpen }
                 onDispose {
                     toggleFullscreenMenu = null
+                    isFullscreenMenuOpen = { false }
                 }
             }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
@@ -737,6 +744,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         physicalKeyboard.reset()
+        rawTouchpadLastX = Float.NaN
+        rawTouchpadLastY = Float.NaN
         gameMouse.releaseByUser()
         super.onPause()
         if (!isChangingConfigurations) vm.onGamepadPause()
@@ -759,6 +768,8 @@ class MainActivity : ComponentActivity() {
         } else {
             lostWindowFocus = true
             physicalKeyboard.reset()
+            rawTouchpadLastX = Float.NaN
+            rawTouchpadLastY = Float.NaN
             gameMouse.releaseByUser()
             vm.releaseAllInput()
         }
@@ -768,8 +779,113 @@ class MainActivity : ComponentActivity() {
         gameMouse.onCaptureChanged(hasCapture, window.decorView)
     }
 
+    private fun buildMotionMeta(ev: MotionEvent): ExternalPointerMotionMeta {
+        val isExt = TouchpadTransform.isExternalPointerEvent(ev)
+        if (!isExt) {
+            return ExternalPointerMotionMeta(
+                isExternalPointer = false,
+                actionMasked = ev.actionMasked,
+                eventTimeMs = ev.eventTime,
+            )
+        }
+        val cls = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) ev.classification else 0
+        val isTwoFingerSwipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            cls == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
+        val isPinch = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            cls == MotionEvent.CLASSIFICATION_PINCH
+        val scrollX = if (isTwoFingerSwipe && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ev.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE)
+        } else {
+            0f
+        }
+        val scrollY = if (isTwoFingerSwipe && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ev.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE)
+        } else {
+            0f
+        }
+        val pinchScale = if (isPinch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ev.getAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR)
+        } else {
+            1f
+        }
+        return ExternalPointerMotionMeta(
+            isExternalPointer = true,
+            isRawTouchpad = TouchpadTransform.isRawTouchpadEvent(ev),
+            isTwoFingerSwipe = isTwoFingerSwipe,
+            isPinch = isPinch,
+            rawButtonMask = ev.buttonState,
+            gestureScrollX = scrollX,
+            gestureScrollY = scrollY,
+            pinchScaleFactor = pinchScale,
+            actionMasked = ev.actionMasked,
+            eventTimeMs = ev.eventTime,
+        )
+    }
+
+    private fun handleRawTouchpadMotion(ev: MotionEvent): Boolean {
+        val st = vm.ui.value
+        if (st.layer != AppLayer.Fullscreen || isFullscreenMenuOpen() || gameMouse.granted) return false
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: android.view.Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation ?: android.view.Surface.ROTATION_0
+        }
+        val (w, h) = currentScreenPixels()
+        val portraitNatural = TouchpadTransform.isPortraitNaturalDisplay(rot, w, h)
+        val rotDeg = TouchpadTransform.resolveCapturedRotationDegrees(st.touchpadRotation, rot, portraitNatural)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                rawTouchpadLastX = ev.x
+                rawTouchpadLastY = ev.y
+                val buttons = ExternalMouseButtons.fromAndroidMask(ev.buttonState)
+                if (buttons.isNotEmpty()) {
+                    vm.externalMouseState.onPress(buttons, ev.eventTime, vm::sendMouseButton)
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                val curX = ev.x
+                val curY = ev.y
+                if (!rawTouchpadLastX.isNaN() && !rawTouchpadLastY.isNaN()) {
+                    val (rx, ry) = TouchpadTransform.rotateDelta(curX - rawTouchpadLastX, curY - rawTouchpadLastY, rotDeg)
+                    val dx = kotlin.math.round(rx).toInt()
+                    val dy = kotlin.math.round(ry).toInt()
+                    if (dx != 0 || dy != 0) vm.sendMouseDelta(dx, dy)
+                }
+                rawTouchpadLastX = curX
+                rawTouchpadLastY = curY
+                val buttons = ExternalMouseButtons.fromAndroidMask(ev.buttonState)
+                vm.externalMouseState.onMove(buttons.isNotEmpty(), buttons, ev.eventTime, vm::sendMouseButton)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                rawTouchpadLastX = Float.NaN
+                rawTouchpadLastY = Float.NaN
+                val buttons = ExternalMouseButtons.fromAndroidMask(ev.buttonState)
+                vm.externalMouseState.onRelease(buttons.isNotEmpty(), buttons, ev.eventTime, vm::sendMouseButton)
+                return true
+            }
+        }
+        return false
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val meta = buildMotionMeta(ev)
+        vm.externalMouseState.updateMotionMeta(meta)
+        if (meta.isRawTouchpad && handleRawTouchpadMotion(ev)) {
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val meta = buildMotionMeta(ev)
+        vm.externalMouseState.updateMotionMeta(meta)
         if (vm.handleGamepadMotionEvent(ev)) {
+            return true
+        }
+        if (meta.isRawTouchpad && handleRawTouchpadMotion(ev)) {
             return true
         }
         if (vm.ui.value.layer == AppLayer.Fullscreen && TouchpadTransform.isExternalPointerEvent(ev)) {
@@ -789,20 +905,34 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                     val btn = ev.actionButton
                     val now = SystemClock.uptimeMillis()
+                    val isPress = ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
                     if (btn == MotionEvent.BUTTON_SECONDARY || btn == MotionEvent.BUTTON_BACK) {
                         vm.recordMouseSecondaryOrBackMotion(now)
                     } else if (btn == MotionEvent.BUTTON_FORWARD) {
                         vm.recordMouseForwardMotion(now)
                     }
                     val handled = super.dispatchGenericMotionEvent(ev)
-                    // Always consume non-primary mouse buttons in Fullscreen so ViewRootImpl
-                    // never falls back to synthesizing KEYCODE_BACK (which would exit Fullscreen).
-                    if (
-                        btn == MotionEvent.BUTTON_SECONDARY ||
+                    val isNonPrimary = btn == MotionEvent.BUTTON_SECONDARY ||
                         btn == MotionEvent.BUTTON_TERTIARY ||
                         btn == MotionEvent.BUTTON_BACK ||
                         btn == MotionEvent.BUTTON_FORWARD
+                    // AndroidComposeView.dispatchGenericMotionEvent does not deliver ACTION_BUTTON_PRESS/RELEASE
+                    // to pointerInput; sync idempotently here so button-only right/middle/side clicks always
+                    // reach Windows without duplicating ACTION_DOWN/UP clicks.
+                    if (!isFullscreenMenuOpen() && !gameMouse.granted &&
+                        (isNonPrimary || vm.externalMouseState.currentHeldButtons().isNotEmpty())
                     ) {
+                        vm.externalMouseState.syncActionButton(
+                            actionButtonMask = btn,
+                            pressed = isPress,
+                            fullButtonMask = ev.buttonState,
+                            nowMs = now,
+                            sendMouseButton = vm::sendMouseButton,
+                        )
+                    }
+                    // Always consume non-primary mouse buttons in Fullscreen so ViewRootImpl
+                    // never falls back to synthesizing KEYCODE_BACK (which would exit Fullscreen).
+                    if (isNonPrimary) {
                         return true
                     }
                     return handled
