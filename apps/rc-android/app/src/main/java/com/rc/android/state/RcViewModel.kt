@@ -189,6 +189,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         val touchpadRotation = TouchpadRotation.fromPref(sp.getString("touchpad_rotation", null))
         val naturalScroll = sp.getBoolean("natural_scroll", false)
+        val showScrollWheel = sp.getBoolean("show_scroll_wheel", true)
         val moonlightShortcuts = sp.getBoolean("moonlight_shortcuts", true)
         val winKeyRemap = WinKeyRemap.fromPref(sp.getString("win_key_remap", null))
         val extendedDisplayEdge = ExtendedDisplayEdge.fromPref(sp.getString("extended_display_edge", null))
@@ -204,6 +205,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 fullscreenOrientation = fullscreenOrientation,
                 touchpadRotation = touchpadRotation,
                 naturalScroll = naturalScroll,
+                showScrollWheel = showScrollWheel,
                 moonlightShortcuts = moonlightShortcuts,
                 winKeyRemap = winKeyRemap,
                 extendedDisplayEdge = extendedDisplayEdge,
@@ -569,6 +571,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(naturalScroll = enabled) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("natural_scroll", enabled)?.apply()
+    }
+
+    fun setShowScrollWheel(enabled: Boolean) {
+        _ui.update { it.copy(showScrollWheel = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("show_scroll_wheel", enabled)?.apply()
     }
 
     fun setMoonlightShortcuts(enabled: Boolean) {

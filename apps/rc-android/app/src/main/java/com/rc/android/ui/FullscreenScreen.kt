@@ -2,6 +2,7 @@ package com.rc.android.ui
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -102,6 +103,7 @@ import com.rc.android.input.GameMouseCapture
 import com.rc.android.input.GameMouseCursor
 import com.rc.android.input.HapticRole
 import com.rc.android.input.HapticStyle
+import com.rc.android.input.PhysicalKeyboardMapper
 import com.rc.android.input.TouchpadRotation
 import com.rc.android.input.TouchpadTransform
 import com.rc.android.input.VirtualGamepadHaptics
@@ -158,6 +160,7 @@ fun FullscreenScreen(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
     onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -200,8 +203,28 @@ fun FullscreenScreen(
     val imeShown = WindowInsets.isImeVisible
     val imeTargetVisible = imeTargetBottomPx > 0 || (imeShown && imeBottomPx == 0)
 
-    val hasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
+    val morphCtx = LocalContext.current
+    val configHasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
         config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    var inputMgrHasPhysicalKeyboard by remember {
+        mutableStateOf(runCatching { PhysicalKeyboardMapper.hasConnectedPhysicalKeyboard() }.getOrDefault(false))
+    }
+    DisposableEffect(morphCtx) {
+        val im = morphCtx.getSystemService(android.content.Context.INPUT_SERVICE) as? InputManager
+        val refresh = {
+            inputMgrHasPhysicalKeyboard =
+                runCatching { PhysicalKeyboardMapper.hasConnectedPhysicalKeyboard() }.getOrDefault(false)
+        }
+        refresh()
+        val listener = object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(deviceId: Int) = refresh()
+            override fun onInputDeviceRemoved(deviceId: Int) = refresh()
+            override fun onInputDeviceChanged(deviceId: Int) = refresh()
+        }
+        im?.registerInputDeviceListener(listener, null)
+        onDispose { im?.unregisterInputDeviceListener(listener) }
+    }
+    val hasHardwareKeyboard = configHasHardwareKeyboard || inputMgrHasPhysicalKeyboard
 
     var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var capsuleDimmed by remember { mutableStateOf(false) }
@@ -212,7 +235,6 @@ fun FullscreenScreen(
     var morphPosResetTick by remember { mutableIntStateOf(0) }
     var draftTapNonce by remember { mutableIntStateOf(0) }
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
-    val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
     val nativeInput = remember(hostComposeView) {
@@ -1363,6 +1385,8 @@ fun FullscreenScreen(
                 onSetExtendedDisplayEdge = onSetExtendedDisplayEdge,
                 onSetTouchpadRotation = onSetTouchpadRotation,
                 onSetNaturalScroll = onSetNaturalScroll,
+                hasPhysicalKeyboard = hasHardwareKeyboard,
+                onSetShowScrollWheel = onSetShowScrollWheel,
                 onSetMoonlightShortcuts = onSetMoonlightShortcuts,
                 onSetWinKeyRemap = onSetWinKeyRemap,
                 onOpenCreateVirtualDisplay = {
@@ -1581,8 +1605,14 @@ fun FullscreenScreen(
         val wheelMaxOffX = (screenW - wheelSizePx - edgePadPx - wheelBaseX).coerceAtLeast(0f)
         val wheelMinOffY = (topSafePx - wheelBaseY).coerceAtMost(0f)
         val wheelMaxOffY = (screenH - wheelSizePx - bottomSafePx - wheelBaseY).coerceAtLeast(0f)
+        val scrollWheelVisible = PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+            userEnabled = state.showScrollWheel,
+            hasPhysicalKeyboard = hasHardwareKeyboard,
+            menuExpanded = menuExpanded,
+            virtualGamepadOpen = state.virtualGamepadOpen,
+        )
         AnimatedVisibility(
-            visible = !menuExpanded && !state.virtualGamepadOpen,
+            visible = scrollWheelVisible,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(

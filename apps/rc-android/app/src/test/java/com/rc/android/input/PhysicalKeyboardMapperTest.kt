@@ -1,10 +1,13 @@
 package com.rc.android.input
 
+import android.view.InputDevice
 import android.view.KeyEvent
 import com.rc.android.ui.MacScan
 import com.rc.android.ui.Scan
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhysicalKeyboardMapperTest {
@@ -204,5 +207,55 @@ class PhysicalKeyboardMapperTest {
             mapper.onKeyEvent(KeyEvent.KEYCODE_ESCAPE, true, 0, false, offCfg),
         )
         assertNull(mapper.onKeyEvent(KeyEvent.KEYCODE_MEDIA_NEXT, true, 0, false, offCfg))
+    }
+
+    @Test
+    fun physicalKeyboardDetectionAndScrollWheelVisibilityRules() {
+        assertTrue(PhysicalKeyboardMapper.isPhysicalFullKeyboard(3, isVirtual = false, InputDevice.KEYBOARD_TYPE_ALPHABETIC))
+        assertFalse(PhysicalKeyboardMapper.isPhysicalFullKeyboard(-1, isVirtual = false, InputDevice.KEYBOARD_TYPE_ALPHABETIC))
+        assertFalse(PhysicalKeyboardMapper.isPhysicalFullKeyboard(3, isVirtual = true, InputDevice.KEYBOARD_TYPE_ALPHABETIC))
+        assertFalse(PhysicalKeyboardMapper.isPhysicalFullKeyboard(3, isVirtual = false, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC))
+
+        // Visible only when user enabled AND no physical keyboard AND no menu/gamepad open
+        assertTrue(
+            PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+                userEnabled = true,
+                hasPhysicalKeyboard = false,
+                menuExpanded = false,
+                virtualGamepadOpen = false,
+            ),
+        )
+        assertFalse(
+            PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+                userEnabled = false,
+                hasPhysicalKeyboard = false,
+                menuExpanded = false,
+                virtualGamepadOpen = false,
+            ),
+        )
+        assertFalse(
+            PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+                userEnabled = true,
+                hasPhysicalKeyboard = true,
+                menuExpanded = false,
+                virtualGamepadOpen = false,
+            ),
+        )
+        assertFalse(
+            PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+                userEnabled = true,
+                hasPhysicalKeyboard = false,
+                menuExpanded = true,
+                virtualGamepadOpen = false,
+            ),
+        )
+        assertFalse(
+            PhysicalKeyboardMapper.shouldShowVirtualScrollWheel(
+                userEnabled = true,
+                hasPhysicalKeyboard = false,
+                menuExpanded = false,
+                virtualGamepadOpen = true,
+            ),
+        )
     }
 }

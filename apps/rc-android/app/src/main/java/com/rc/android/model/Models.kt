@@ -548,6 +548,7 @@ data class RcUiState(
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val touchpadRotation: TouchpadRotation = TouchpadRotation.Auto,
     val naturalScroll: Boolean = false,
+    val showScrollWheel: Boolean = true,
     val moonlightShortcuts: Boolean = true,
     val winKeyRemap: WinKeyRemap = WinKeyRemap.Default,
     val hostHdrAvailable: Boolean = false,

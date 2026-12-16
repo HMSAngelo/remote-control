@@ -1,5 +1,6 @@
 package com.rc.android.input
 
+import android.view.InputDevice
 import android.view.KeyEvent
 import com.rc.android.ui.MacScan
 import com.rc.android.ui.Scan
@@ -247,6 +248,22 @@ class PhysicalKeyboardMapper {
     }
 
     companion object {
+        fun isPhysicalFullKeyboard(deviceId: Int, isVirtual: Boolean, keyboardType: Int): Boolean =
+            deviceId > 0 && !isVirtual && keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+
+        fun hasConnectedPhysicalKeyboard(): Boolean =
+            InputDevice.getDeviceIds().any { id ->
+                val dev = InputDevice.getDevice(id)
+                dev != null && isPhysicalFullKeyboard(dev.id, dev.isVirtual, dev.keyboardType)
+            }
+
+        fun shouldShowVirtualScrollWheel(
+            userEnabled: Boolean,
+            hasPhysicalKeyboard: Boolean,
+            menuExpanded: Boolean,
+            virtualGamepadOpen: Boolean,
+        ): Boolean = userEnabled && !hasPhysicalKeyboard && !menuExpanded && !virtualGamepadOpen
+
         internal fun escChordFunctionScan(keyCode: Int): Int? = when (keyCode) {
             KeyEvent.KEYCODE_1 -> Scan.f(1)
             KeyEvent.KEYCODE_2 -> Scan.f(2)

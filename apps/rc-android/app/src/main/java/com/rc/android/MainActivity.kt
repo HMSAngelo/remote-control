@@ -538,6 +538,7 @@ class MainActivity : ComponentActivity() {
                                     onSetExtendedDisplayEdge = { vm.setExtendedDisplayEdge(it) },
                                     onSetTouchpadRotation = { vm.setTouchpadRotation(it) },
                                     onSetNaturalScroll = { vm.setNaturalScroll(it) },
+                                    onSetShowScrollWheel = { vm.setShowScrollWheel(it) },
                                     onSetMoonlightShortcuts = { vm.setMoonlightShortcuts(it) },
                                     onSetWinKeyRemap = { vm.setWinKeyRemap(it) },
                                     onOpenCreateVirtualDisplay = {

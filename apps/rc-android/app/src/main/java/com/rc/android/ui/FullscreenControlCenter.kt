@@ -143,6 +143,8 @@ internal fun FullscreenControlCenterPopover(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    hasPhysicalKeyboard: Boolean = false,
+    onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
     onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -239,6 +241,8 @@ internal fun FullscreenControlCenterPopover(
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         onSetTouchpadRotation = onSetTouchpadRotation,
                         onSetNaturalScroll = onSetNaturalScroll,
+                        hasPhysicalKeyboard = hasPhysicalKeyboard,
+                        onSetShowScrollWheel = onSetShowScrollWheel,
                         onSetMoonlightShortcuts = onSetMoonlightShortcuts,
                         onSetWinKeyRemap = onSetWinKeyRemap,
                         morphOrderCount = morphOrder.size,
@@ -344,6 +348,8 @@ private fun ControlCenterRootPage(
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    hasPhysicalKeyboard: Boolean = false,
+    onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
     onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
     morphOrderCount: Int,
@@ -542,6 +548,24 @@ private fun ControlCenterRootPage(
             subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
+        )
+        P2ToggleRow(
+            title = if (s.isEn) "Virtual Scroll Wheel" else "右下角四向滚轮圆盘",
+            subtitle = when {
+                !state.showScrollWheel -> if (s.isEn) "Hidden in fullscreen" else "已隐藏右下角四向滚轮圆盘"
+                hasPhysicalKeyboard -> if (s.isEn) {
+                    "Auto-hidden while a physical keyboard is connected"
+                } else {
+                    "已检测到物理键盘，当前自动隐藏（断开键盘后恢复）"
+                }
+                else -> if (s.isEn) {
+                    "Bottom-right scroll wheel; auto-hides with physical keyboard"
+                } else {
+                    "右下角显示四向滚轮圆盘，检测到物理键盘时自动隐藏"
+                }
+            },
+            checked = state.showScrollWheel,
+            onCheckedChange = onSetShowScrollWheel,
         )
         if (!state.hostMac) P2ToggleRow(
             title = if (s.isEn) "Native multi-touch" else "原生多点触控",
