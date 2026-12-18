@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -202,6 +202,55 @@ impl HdrChoice {
     }
 }
 
+/// Preferred video codec (`CODEC_PREF_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodecChoice {
+    #[default]
+    Auto,
+    Av1,
+    Hevc,
+    H264,
+}
+
+impl CodecChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            CodecChoice::Auto => crate::i18n::tr("自动", "Auto"),
+            CodecChoice::Av1 => "AV1",
+            CodecChoice::Hevc => "HEVC",
+            CodecChoice::H264 => "H.264",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CodecChoice::Auto => "auto",
+            CodecChoice::Av1 => "av1",
+            CodecChoice::Hevc => "hevc",
+            CodecChoice::H264 => "h264",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(CodecChoice::Auto),
+            "av1" => Some(CodecChoice::Av1),
+            "hevc" => Some(CodecChoice::Hevc),
+            "h264" => Some(CodecChoice::H264),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            CodecChoice::Auto => crate::proto::CODEC_PREF_AUTO,
+            CodecChoice::Av1 => crate::proto::CODEC_PREF_AV1,
+            CodecChoice::Hevc => crate::proto::CODEC_PREF_HEVC,
+            CodecChoice::H264 => crate::proto::CODEC_PREF_H264,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub res: Res,
@@ -219,6 +268,10 @@ pub struct Choice {
     pub adaptive: AdaptiveChoice,
     /// End-to-end 10-bit HDR10 preference.
     pub hdr: HdrChoice,
+    /// Preferred video codec (Auto / AV1 / HEVC / H.264).
+    pub codec: CodecChoice,
+    /// Fullscreen VRR / DXGI AllowTearing ultra-low-latency presentation.
+    pub vrr_low_latency: bool,
 }
 
 impl Default for Choice {
@@ -232,6 +285,8 @@ impl Default for Choice {
             scale_mode: ScaleMode::Fit,
             adaptive: AdaptiveChoice::Balanced,
             hdr: HdrChoice::Auto,
+            codec: CodecChoice::Auto,
+            vrr_low_latency: true,
         }
     }
 }
@@ -260,6 +315,7 @@ pub const ADAPTIVE_MODES: [AdaptiveChoice; 4] = [
     AdaptiveChoice::Off,
 ];
 pub const HDR_MODES: [HdrChoice; 3] = [HdrChoice::Auto, HdrChoice::On, HdrChoice::Off];
+pub const CODEC_MODES: [CodecChoice; 4] = [CodecChoice::Auto, CodecChoice::Av1, CodecChoice::Hevc, CodecChoice::H264];
 pub const SCALE_MODES: [ScaleMode; 3] = [ScaleMode::Fit, ScaleMode::Fill, ScaleMode::Stretch];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
@@ -295,9 +351,46 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Lock-free mirror of the active viewer `ScaleMode` for the render and input hot paths.
 static SCALE_MODE: AtomicU8 = AtomicU8::new(0);
+/// Lock-free mirror of fullscreen VRR / AllowTearing low-latency presentation toggle.
+static VRR_LOW_LATENCY: AtomicBool = AtomicBool::new(true);
+/// Whether this Windows viewer GPU passed hardware AV1 decoder probing.
+static VIEWER_CAN_AV1: AtomicBool = AtomicBool::new(false);
 
 pub fn scale_mode() -> ScaleMode {
     ScaleMode::from_u8(SCALE_MODE.load(Ordering::Acquire))
+}
+
+pub fn vrr_low_latency() -> bool {
+    VRR_LOW_LATENCY.load(Ordering::Acquire)
+}
+
+pub fn set_viewer_can_av1(can: bool) {
+    VIEWER_CAN_AV1.store(can, Ordering::Release);
+}
+
+pub fn viewer_can_av1() -> bool {
+    VIEWER_CAN_AV1.load(Ordering::Acquire)
+}
+
+/// Disables AV1 decode advertisement mid-session if hardware AV1 decoding fails,
+/// immediately notifying a v1.9+ host to step down to HEVC/H.264.
+pub fn disable_viewer_av1() {
+    if !VIEWER_CAN_AV1.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let send_msg = {
+        let g = STATE.lock().unwrap();
+        g.as_ref().and_then(|s| {
+            if s.streaming.is_some_and(|(_, st)| st.codec_pref_supported) {
+                s.ctrl.clone().map(|c| (c, s.choice.codec.to_wire()))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((c, pref)) = send_msg {
+        let _ = c.send(Msg::SetCodecPref { pref, can_av1: false });
+    }
 }
 
 impl Choice {
@@ -337,9 +430,15 @@ impl Choice {
         if self.scale_mode == ScaleMode::Fit
             && self.adaptive == AdaptiveChoice::Balanced
             && self.hdr == HdrChoice::Auto
+            && self.codec == CodecChoice::Auto
+            && self.vrr_low_latency
         {
             format!("{device}\t{res}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8)
-        } else if self.adaptive == AdaptiveChoice::Balanced && self.hdr == HdrChoice::Auto {
+        } else if self.adaptive == AdaptiveChoice::Balanced
+            && self.hdr == HdrChoice::Auto
+            && self.codec == CodecChoice::Auto
+            && self.vrr_low_latency
+        {
             format!(
                 "{device}\t{res}\t{}\t{}\t{}\t{}\t{}",
                 self.fps,
@@ -348,7 +447,7 @@ impl Choice {
                 self.relay_only as u8,
                 self.scale_mode.as_str()
             )
-        } else {
+        } else if self.codec == CodecChoice::Auto && self.vrr_low_latency {
             format!(
                 "{device}\t{res}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 self.fps,
@@ -359,18 +458,33 @@ impl Choice {
                 self.adaptive.as_str(),
                 self.hdr.as_str()
             )
+        } else {
+            format!(
+                "{device}\t{res}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.fps,
+                self.mbps,
+                self.sharp as u8,
+                self.relay_only as u8,
+                self.scale_mode.as_str(),
+                self.adaptive.as_str(),
+                self.hdr.as_str(),
+                self.codec.as_str(),
+                self.vrr_low_latency as u8
+            )
         }
     }
 
     fn parse(line: &str) -> Option<(&str, Choice)> {
         let f: Vec<&str> = line.trim_end().split('\t').collect();
-        let (device, res, fps, mbps, sharp, relay_only, scale, adaptive, hdr) = match f[..] {
-            [d, r, f, m] => (d, r, f, m, "0", "0", "fit", "balanced", "auto"),
-            [d, r, f, m, s] => (d, r, f, m, s, "0", "fit", "balanced", "auto"),
-            [d, r, f, m, s, o] => (d, r, f, m, s, o, "fit", "balanced", "auto"),
-            [d, r, f, m, s, o, sc] => (d, r, f, m, s, o, sc, "balanced", "auto"),
-            [d, r, f, m, s, o, sc, ad] => (d, r, f, m, s, o, sc, ad, "auto"),
-            [d, r, f, m, s, o, sc, ad, hd] => (d, r, f, m, s, o, sc, ad, hd),
+        let (device, res, fps, mbps, sharp, relay_only, scale, adaptive, hdr, codec, vrr) = match f[..] {
+            [d, r, f, m] => (d, r, f, m, "0", "0", "fit", "balanced", "auto", "auto", "1"),
+            [d, r, f, m, s] => (d, r, f, m, s, "0", "fit", "balanced", "auto", "auto", "1"),
+            [d, r, f, m, s, o] => (d, r, f, m, s, o, "fit", "balanced", "auto", "auto", "1"),
+            [d, r, f, m, s, o, sc] => (d, r, f, m, s, o, sc, "balanced", "auto", "auto", "1"),
+            [d, r, f, m, s, o, sc, ad] => (d, r, f, m, s, o, sc, ad, "auto", "auto", "1"),
+            [d, r, f, m, s, o, sc, ad, hd] => (d, r, f, m, s, o, sc, ad, hd, "auto", "1"),
+            [d, r, f, m, s, o, sc, ad, hd, cd] => (d, r, f, m, s, o, sc, ad, hd, cd, "1"),
+            [d, r, f, m, s, o, sc, ad, hd, cd, vr] => (d, r, f, m, s, o, sc, ad, hd, cd, vr),
             _ => return None,
         };
         let res = match res {
@@ -394,6 +508,8 @@ impl Choice {
                 scale_mode: ScaleMode::parse(scale)?,
                 adaptive: AdaptiveChoice::parse(adaptive)?,
                 hdr: HdrChoice::parse(hdr)?,
+                codec: CodecChoice::parse(codec)?,
+                vrr_low_latency: flag(vrr)?,
             },
         ))
     }
@@ -478,6 +594,7 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
     }
     let screen = screen_at_pointer();
     SCALE_MODE.store(choice.scale_mode.to_u8(), Ordering::Release);
+    VRR_LOW_LATENCY.store(choice.vrr_low_latency, Ordering::Release);
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
     *STATE.lock().unwrap() =
         Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None, hdr_state: (false, false) });
@@ -764,6 +881,7 @@ fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
         (true, false) => 2,
         // auto_mode defaults to true; false means the user explicitly chose custom.
         (false, false) => crate::privacy::PRIVACY_CUSTOM_ONLY,
+        (false, true) if pref.auto_privacy => crate::privacy::PRIVACY_FOLLOW_ONLY,
         (false, true) => 0,
     }
 }
@@ -868,6 +986,9 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
     if scale_changed {
         SCALE_MODE.store(s.choice.scale_mode.to_u8(), Ordering::Release);
     }
+    if s.choice.vrr_low_latency != before.vrr_low_latency {
+        VRR_LOW_LATENCY.store(s.choice.vrr_low_latency, Ordering::Release);
+    }
     log!("picture: {:?}", s.choice);
     if s.save
         && let Err(e) = store(&s.device, &s.choice)
@@ -880,6 +1001,7 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
         || s.choice.sharp != before.sharp;
     let adaptive_changed = s.choice.adaptive != before.adaptive;
     let hdr_changed = s.choice.hdr != before.hdr;
+    let codec_changed = s.choice.codec != before.codec;
     if s.choice.relay_only != before.relay_only {
         if let Some(l) = &s.line {
             let _ = l.send(s.choice.relay_only);
@@ -899,6 +1021,15 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
             {
                 let _ = c.send(Msg::SetHdr { mode: s.choice.hdr.to_wire() });
             }
+        }
+        if codec_changed
+            && s.streaming.is_some_and(|(_, st)| st.codec_pref_supported)
+            && let Some(c) = &s.ctrl
+        {
+            let _ = c.send(Msg::SetCodecPref {
+                pref: s.choice.codec.to_wire(),
+                can_av1: viewer_can_av1(),
+            });
         }
     }
     drop(g);
@@ -1003,6 +1134,8 @@ fn takes(now: &Choice, file: &Choice) -> bool {
         || now.scale_mode != file.scale_mode
         || now.adaptive != file.adaptive
         || now.hdr != file.hdr
+        || now.codec != file.codec
+        || now.vrr_low_latency != file.vrr_low_latency
 }
 
 /// Take the file's picture and ask the host for it. A device without a line is
@@ -1025,6 +1158,7 @@ fn reload(device: &str) -> bool {
     let scale_changed = s.choice.scale_mode != want.scale_mode;
     let adaptive_changed = s.choice.adaptive != want.adaptive;
     let hdr_changed = s.choice.hdr != want.hdr;
+    let codec_changed = s.choice.codec != want.codec;
     s.choice.res = want.res;
     s.choice.fps = want.fps;
     s.choice.mbps = want.mbps;
@@ -1032,9 +1166,12 @@ fn reload(device: &str) -> bool {
     s.choice.scale_mode = want.scale_mode;
     s.choice.adaptive = want.adaptive;
     s.choice.hdr = want.hdr;
+    s.choice.codec = want.codec;
+    s.choice.vrr_low_latency = want.vrr_low_latency;
     if scale_changed {
         SCALE_MODE.store(want.scale_mode.to_u8(), Ordering::Release);
     }
+    VRR_LOW_LATENCY.store(want.vrr_low_latency, Ordering::Release);
     log!("picture: the same as the other windows: {:?}", s.choice);
     if stream_changed {
         send(s);
@@ -1049,6 +1186,15 @@ fn reload(device: &str) -> bool {
             let _ = c.send(Msg::SetHdr { mode: s.choice.hdr.to_wire() });
         }
     }
+    if codec_changed
+        && s.streaming.is_some_and(|(_, st)| st.codec_pref_supported)
+        && let Some(c) = &s.ctrl
+    {
+        let _ = c.send(Msg::SetCodecPref {
+            pref: s.choice.codec.to_wire(),
+            can_av1: viewer_can_av1(),
+        });
+    }
     drop(g);
     if scale_changed {
         crate::window::wake_render();
@@ -1059,19 +1205,30 @@ fn reload(device: &str) -> bool {
 /// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     let mut sync_ext = None;
+    let mut sync_codec = None;
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         let first_ext = streaming.stream_ext_supported
             && !s.streaming.is_some_and(|(_, prev)| prev.stream_ext_supported);
+        let first_codec = streaming.codec_pref_supported
+            && !s.streaming.is_some_and(|(_, prev)| prev.codec_pref_supported);
         s.streaming = Some((size, streaming));
         if first_ext
             && let Some(c) = &s.ctrl
         {
             sync_ext = Some((c.clone(), s.choice.adaptive.to_wire(), s.choice.hdr.to_wire()));
         }
+        if first_codec
+            && let Some(c) = &s.ctrl
+        {
+            sync_codec = Some((c.clone(), s.choice.codec.to_wire(), viewer_can_av1()));
+        }
     }
     if let Some((c, adaptive, hdr)) = sync_ext {
         let _ = c.send(Msg::AdaptiveBitrate { mode: adaptive });
         let _ = c.send(Msg::SetHdr { mode: hdr });
+    }
+    if let Some((c, pref, can_av1)) = sync_codec {
+        let _ = c.send(Msg::SetCodecPref { pref, can_av1 });
     }
     crate::toolbar::refresh();
 }
@@ -1081,6 +1238,7 @@ pub fn reset_streaming_ext() {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         if let Some((_, st)) = &mut s.streaming {
             st.stream_ext_supported = false;
+            st.codec_pref_supported = false;
         }
         s.hdr_state = (false, false);
     }
@@ -1135,6 +1293,28 @@ mod tests {
     }
 
     #[test]
+    fn automatic_privacy_follows_controller_unless_custom_was_selected() {
+        let follow = follow_vdisplay_spec_for_screen(Screen {
+            size: (2560, 1600), hz: 240, dpi_percent: 150,
+        });
+        let saved = VdisplaySpec { width: 3840, height: 2160, hz: 144, dpi_percent: 200 };
+        let mut pref = VdisplayPref { auto_privacy: true, ..Default::default() };
+        let mut hello = VdisplayHello {
+            auto_spec: follow,
+            saved_spec: saved,
+            auto_privacy: true,
+            auto_mode: vdisplay_hello_mode(&pref),
+            ..Default::default()
+        };
+        assert_eq!(crate::privacy::preferred_spec(&hello), Some(VdisplaySpec {
+            width: 2560, height: 1600, hz: 240, dpi_percent: 150,
+        }));
+        pref.auto_mode = false;
+        hello.auto_mode = vdisplay_hello_mode(&pref);
+        assert_eq!(crate::privacy::preferred_spec(&hello), Some(saved));
+    }
+
+    #[test]
     fn vdisp_pref_remember_round_trip_and_legacy_compat() {
         for legacy in [
             "peer\tdisp1\t1\t0\t1920\t1080",
@@ -1179,9 +1359,9 @@ mod tests {
     fn lines_round_trip() {
         for c in [
             Choice::default(),
-            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, scale_mode: ScaleMode::Fill, adaptive: AdaptiveChoice::Aggressive, hdr: HdrChoice::On },
-            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false, scale_mode: ScaleMode::Stretch, adaptive: AdaptiveChoice::Conservative, hdr: HdrChoice::Off },
-            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Off, hdr: HdrChoice::Auto },
+            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, scale_mode: ScaleMode::Fill, adaptive: AdaptiveChoice::Aggressive, hdr: HdrChoice::On, codec: CodecChoice::Av1, vrr_low_latency: true },
+            Choice { res: Res::Short(1440), fps: 240, mbps: 150, sharp: true, relay_only: false, scale_mode: ScaleMode::Stretch, adaptive: AdaptiveChoice::Conservative, hdr: HdrChoice::Off, codec: CodecChoice::Hevc, vrr_low_latency: false },
+            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Off, hdr: HdrChoice::Auto, codec: CodecChoice::H264, vrr_low_latency: true },
         ] {
             let line = c.line("abc");
             assert_eq!(Choice::parse(&line), Some(("abc", c)), "{line}");
@@ -1209,6 +1389,8 @@ mod tests {
             scale_mode: ScaleMode::Fit,
             adaptive: AdaptiveChoice::Balanced,
             hdr: HdrChoice::Auto,
+            codec: CodecChoice::Auto,
+            vrr_low_latency: true,
         };
         assert!(!takes(&mine, &mine));
         assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
@@ -1224,7 +1406,7 @@ mod tests {
         let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 165, 0, false, true));
-        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Balanced, hdr: HdrChoice::Auto }.quality(screen);
+        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, scale_mode: ScaleMode::Fit, adaptive: AdaptiveChoice::Balanced, hdr: HdrChoice::Auto, codec: CodecChoice::Auto, vrr_low_latency: true }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));

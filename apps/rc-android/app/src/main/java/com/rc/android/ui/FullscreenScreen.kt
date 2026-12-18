@@ -112,6 +112,7 @@ import com.rc.android.input.VirtualGamepadLayoutStore
 import com.rc.android.input.WinKeyRemap
 import com.rc.android.input.gameMouseCursor
 import com.rc.android.model.ExtendedDisplayEdge
+import com.rc.android.model.RemoteClipFileItem
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -160,6 +161,13 @@ fun FullscreenScreen(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetTouchpadSensitivity: (Float) -> Unit = {},
+    onSetTouchpadScrollSpeed: (Float) -> Unit = {},
+    onSetLowLatencyAudio: (Boolean) -> Unit = {},
+    onSetClipboardSyncEnabled: (Boolean) -> Unit = {},
+    onSyncClipboardNow: () -> Unit = {},
+    onDownloadClipboardFile: (RemoteClipFileItem) -> Unit = {},
+    onPickFilesToUpload: () -> Unit = {},
     onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
     onSetWinKeyRemap: (WinKeyRemap) -> Unit = {},
@@ -1131,6 +1139,7 @@ fun FullscreenScreen(
                 cornerRadius = 0.dp,
                 hideSystemPointer = true,
                 hdrActive = state.streamingHdr,
+                targetFps = state.streamMeta.fps.takeIf { it > 0 } ?: state.quality.fpsPreset,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
@@ -1385,6 +1394,13 @@ fun FullscreenScreen(
                 onSetExtendedDisplayEdge = onSetExtendedDisplayEdge,
                 onSetTouchpadRotation = onSetTouchpadRotation,
                 onSetNaturalScroll = onSetNaturalScroll,
+                onSetTouchpadSensitivity = onSetTouchpadSensitivity,
+                onSetTouchpadScrollSpeed = onSetTouchpadScrollSpeed,
+                onSetLowLatencyAudio = onSetLowLatencyAudio,
+                onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
+                onSyncClipboardNow = onSyncClipboardNow,
+                onDownloadClipboardFile = onDownloadClipboardFile,
+                onPickFilesToUpload = onPickFilesToUpload,
                 hasPhysicalKeyboard = hasHardwareKeyboard,
                 onSetShowScrollWheel = onSetShowScrollWheel,
                 onSetMoonlightShortcuts = onSetMoonlightShortcuts,

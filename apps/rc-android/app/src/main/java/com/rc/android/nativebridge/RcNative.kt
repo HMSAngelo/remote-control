@@ -38,6 +38,9 @@ interface NativeCallback {
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
     fun onHdrState(sessionToken: Long, hostHdr: Boolean, streamingHdr: Boolean)
+    fun onClipboardText(sessionToken: Long, text: String)
+    fun onClipboardFiles(sessionToken: Long, filesJson: String)
+    fun onFileTransferState(sessionToken: Long, transferJson: String)
     fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, hdr: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
     fun onAudioState(sessionToken: Long, audioJson: String)
     fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray)
@@ -117,6 +120,13 @@ object RcNative {
     )
     external fun nativeSetAdaptiveBitrate(mode: Int)
     external fun nativeSetHdrMode(mode: Int)
+    external fun nativeSetAv1Supported(supported: Boolean)
+    external fun nativeSetCodecPref(pref: Int)
+    external fun nativeSendClipboardText(text: String)
+    external fun nativeDownloadClipboardFile(sessionToken: Long, seq: Long, index: Int, fileName: String, destPath: String)
+    external fun nativePushFile(sessionToken: Long, fileName: String, srcPath: String)
+    external fun nativeSetDeviceMac(idHex: String, mac: String): String
+    external fun nativeWakeDevice(idHex: String, macOverride: String): String
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeSendMouseButton(button: Int, down: Boolean)

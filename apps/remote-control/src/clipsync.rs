@@ -32,7 +32,7 @@ use crate::{
     clipboard::{Clipboard, Content, FORMAT_FILES, MAX_TRANSFER, Remote},
     clipfiles::{self, Source},
     log,
-    proto::{Msg, STREAM_FILE},
+    proto::{Msg, STREAM_FILE, STREAM_FILE_PUSH},
 };
 
 /// Copies of files here whose files the other side may still read (a paste
@@ -46,6 +46,8 @@ pub struct ClipSync {
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
     /// Files are read as the console user (a host running as the service).
     service: bool,
+    accept_push: bool,
+    upload_slot: tokio::sync::Semaphore,
 }
 
 impl ClipSync {
@@ -64,6 +66,8 @@ impl ClipSync {
             order: Mutex::new(ClipOrder::new(host)),
             served: Mutex::default(),
             service,
+            accept_push: host,
+            upload_slot: tokio::sync::Semaphore::new(2),
         });
         tokio::spawn(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync)));
         tokio::spawn(serve_loop(conn.clone(), Arc::downgrade(&sync)));
@@ -218,7 +222,7 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
         let sync = sync.clone();
         tokio::spawn(async move {
             let mut kind = [0u8; 1];
-            if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_FILE {
+            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(30), recv.read_exact(&mut kind)).await, Ok(Ok(()))) {
                 let _ = recv.stop(0u32.into());
                 return;
             }
@@ -227,10 +231,32 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
                 return;
             };
             let t0 = Instant::now();
-            let lookup = |seq, index| sync.served_path(seq, index);
-            match clipfiles::serve(send, recv, lookup, sync.service).await {
-                Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
-                Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
+            match kind[0] {
+                STREAM_FILE => {
+                    let lookup = |seq, index| sync.served_path(seq, index);
+                    match clipfiles::serve(send, recv, lookup, sync.service).await {
+                        Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
+                        Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
+                    }
+                }
+                STREAM_FILE_PUSH if sync.accept_push => {
+                    let Ok(_slot) = sync.upload_slot.try_acquire() else {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    };
+                    match clipfiles::receive_pushed_file(send, recv, sync.service).await {
+                        Ok((path, n)) => log!(
+                            "file transfer: received {} ({} KB in {} ms)",
+                            path.display(),
+                            n.div_ceil(1024),
+                            t0.elapsed().as_millis()
+                        ),
+                        Err(e) => log!("file transfer: receiving pushed file failed: {e:#}"),
+                    }
+                }
+                _ => {
+                    let _ = recv.stop(0u32.into());
+                }
             }
         });
     }

@@ -83,6 +83,9 @@ pub struct SavedDevice {
     /// `rc_proto::proto::FORM_*` (0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     #[serde(default)]
     pub form: u8,
+    /// Saved host primary NIC MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_mac: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -340,6 +343,7 @@ impl Store {
                     remembered: false,
                     tell_remember: false,
                     form: 0,
+                    wol_mac: None,
                 });
                 (self.data.devices.last_mut().unwrap(), None)
             }
@@ -429,6 +433,44 @@ impl Store {
             .devices
             .iter()
             .any(|d| d.id == id_str && d.remembered)
+    }
+
+    pub fn device_mac(&self, id: &EndpointId) -> Option<String> {
+        let id_str = id.to_string();
+        self.data
+            .devices
+            .iter()
+            .find(|d| d.id == id_str)
+            .and_then(|d| d.wol_mac.clone())
+    }
+
+    /// Saves or clears `wol_mac` for `id`, returning `true` if `store.json` changed.
+    pub fn set_device_mac(&mut self, id: &EndpointId, mac: Option<String>) -> bool {
+        let id_str = id.to_string();
+        let next = mac.filter(|s| !s.is_empty());
+        if let Some(d) = self.data.devices.iter_mut().find(|d| d.id == id_str) {
+            if d.wol_mac != next {
+                d.wol_mac = next;
+                self.save();
+                return true;
+            }
+            return false;
+        }
+        if let Some(m) = next {
+            self.data.devices.push(SavedDevice {
+                id: id_str,
+                name: String::new(),
+                addrs: Vec::new(),
+                home_relays: Vec::new(),
+                remembered: false,
+                tell_remember: false,
+                form: 0,
+                wol_mac: Some(m),
+            });
+            self.save();
+            return true;
+        }
+        false
     }
 
     pub fn set_tell_remember(&mut self, id: &EndpointId, tell: bool) {

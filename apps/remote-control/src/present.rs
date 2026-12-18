@@ -28,10 +28,13 @@ use windows::{
                     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
                 },
-                DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGIOutput1, IDXGIOutput6,
-                IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10,
+                DXGI_HDR_METADATA_TYPE_NONE, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+                DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2,
+                IDXGIFactory5, IDXGIOutput1, IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
+                IDXGISwapChain4,
             },
         },
         System::Threading::WaitForSingleObjectEx,
@@ -54,8 +57,11 @@ pub struct Presenter {
     wait_acquired: bool,
     cur_latency: u32,
     size: (u32, u32),
+    tearing_supported: bool,
     hdr_swapchain: bool,
     sdr_white_nits: f32,
+    display_max_lum: f32,
+    display_max_full_lum: f32,
     last_hdr_probe: std::time::Instant,
     display_hdr_capable: bool,
     scale_mode: crate::quality::ScaleMode,
@@ -91,6 +97,9 @@ impl Presenter {
     pub fn new(gpu: &Gpu, hwnd: HWND) -> Result<Presenter> {
         unsafe {
             let factory: IDXGIFactory2 = gpu.adapter.GetParent()?;
+            let tearing_supported = probe_tearing_support(&factory);
+            let swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                | if tearing_supported { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 };
             let size = client_size(hwnd);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0,
@@ -102,7 +111,7 @@ impl Presenter {
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                Flags: swap_flags,
                 ..Default::default()
             };
             let swap = factory
@@ -127,7 +136,10 @@ impl Presenter {
                 }
                 None
             };
-            let (display_hdr_capable, sdr_white_nits) = probe_swap_hdr(&swap);
+            let (display_hdr_capable, sdr_white_nits, display_max_lum, display_max_full_lum) = probe_swap_hdr(&swap);
+            if tearing_supported {
+                crate::log!("DXGI VRR / AllowTearing swapchain ready");
+            }
             Ok(Presenter {
                 hwnd,
                 swap,
@@ -135,8 +147,11 @@ impl Presenter {
                 wait_acquired: false,
                 cur_latency: 1,
                 size,
+                tearing_supported,
                 hdr_swapchain: false,
                 sdr_white_nits,
+                display_max_lum,
+                display_max_full_lum,
                 last_hdr_probe: std::time::Instant::now(),
                 display_hdr_capable,
                 scale_mode: crate::quality::scale_mode(),
@@ -145,6 +160,14 @@ impl Presenter {
                 vp: None,
             })
         }
+    }
+
+    fn resize_flags(&self) -> DXGI_SWAP_CHAIN_FLAG {
+        let mut f = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+        if self.tearing_supported {
+            f |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+        }
+        DXGI_SWAP_CHAIN_FLAG(f)
     }
 
     pub fn clear_cache(&mut self) {
@@ -203,9 +226,11 @@ impl Presenter {
             }
             let now = (raw.0 as u32, raw.1 as u32);
             if self.last_hdr_probe.elapsed() >= std::time::Duration::from_secs(2) {
-                let (hdr_cap, white) = probe_swap_hdr(&self.swap);
+                let (hdr_cap, white, max_lum, max_full) = probe_swap_hdr(&self.swap);
                 self.display_hdr_capable = hdr_cap;
                 self.sdr_white_nits = white;
+                self.display_max_lum = max_lum;
+                self.display_max_full_lum = max_full;
                 self.last_hdr_probe = std::time::Instant::now();
             }
             let want_hdr_swap = frame_hdr && self.display_hdr_capable && self.shader.is_some();
@@ -217,12 +242,13 @@ impl Presenter {
                 } else {
                     DXGI_FORMAT_UNKNOWN
                 };
+                let rflags = self.resize_flags();
                 if let Err(e) = self.swap.ResizeBuffers(
                     0,
                     now.0,
                     now.1,
                     fmt,
-                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    rflags,
                 ) {
                     if want_hdr_swap && !self.hdr_swapchain {
                         crate::log!("HDR10 swapchain unsupported ({e:#}); tone mapping to SDR");
@@ -234,7 +260,7 @@ impl Presenter {
                                     now.0,
                                     now.1,
                                     DXGI_FORMAT_UNKNOWN,
-                                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                                    rflags,
                                 )
                                 .context("ResizeBuffers")?;
                         }
@@ -252,9 +278,10 @@ impl Presenter {
                             crate::log!("SetColorSpace1({cs:?}) failed: {e:#}");
                         } else {
                             self.hdr_swapchain = want_hdr_swap;
+                            apply_hdr10_metadata(&self.swap, want_hdr_swap, self.display_max_lum, self.display_max_full_lum);
                             crate::log!(
                                 "viewer swapchain switched to {}",
-                                if want_hdr_swap { "HDR10 (10-bit PQ BT.2020)" } else { "SDR (8-bit sRGB)" }
+                                if want_hdr_swap { "HDR10 (10-bit PQ BT.2020 + ST.2086 metadata)" } else { "SDR (8-bit sRGB)" }
                             );
                         }
                     }
@@ -279,7 +306,8 @@ impl Presenter {
                 self.vp.as_ref().expect("set above").blt(&pic.tex, pic.slice, &back, dest)?;
             }
             drop(back);
-            let own_refresh = !crate::window::fullscreen() && crate::quality::frames_fit_screen();
+            let fullscreen = crate::window::fullscreen();
+            let own_refresh = !fullscreen && crate::quality::frames_fit_screen();
             let want_latency = if own_refresh { 1 } else { 2 };
             if want_latency != self.cur_latency {
                 if let Ok(sc2) = self.swap.cast::<IDXGISwapChain2>() {
@@ -288,7 +316,19 @@ impl Presenter {
                 self.cur_latency = want_latency;
             }
             self.wait_acquired = false;
-            self.swap.Present(u32::from(own_refresh), DXGI_PRESENT(0)).ok().context("Present")?;
+            let sync_interval = u32::from(own_refresh);
+            // DXGI_PRESENT_ALLOW_TEARING activates hardware independent flip + VRR (G-Sync / FreeSync)
+            // with zero compositor frame delay. DXGI forbids it when sync_interval > 0.
+            let present_flags = if sync_interval == 0
+                && fullscreen
+                && self.tearing_supported
+                && crate::quality::vrr_low_latency()
+            {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            self.swap.Present(sync_interval, present_flags).ok().context("Present")?;
             Ok(Some(()))
         }
     }
@@ -373,21 +413,84 @@ impl Drop for Presenter {
     }
 }
 
+/// Checks whether the DXGI factory/OS supports `DXGI_PRESENT_ALLOW_TEARING` for VRR / low-latency flip.
+fn probe_tearing_support(factory: &IDXGIFactory2) -> bool {
+    unsafe {
+        let Ok(f5) = factory.cast::<IDXGIFactory5>() else {
+            return false;
+        };
+        let mut allow: u32 = 0;
+        f5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            &mut allow as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && allow != 0
+    }
+}
+
+/// Builds standard SMPTE ST.2086 BT.2020 HDR10 static metadata clamped to the viewer monitor's peak luminance.
+fn build_hdr10_metadata(max_lum_nits: f32, max_full_lum_nits: f32) -> DXGI_HDR_METADATA_HDR10 {
+    let peak = if max_lum_nits.is_finite() && max_lum_nits >= 200.0 {
+        max_lum_nits.clamp(200.0, 10_000.0).round() as u32
+    } else {
+        1000
+    };
+    let max_fall = if max_full_lum_nits.is_finite() && max_full_lum_nits >= 100.0 {
+        max_full_lum_nits.clamp(100.0, peak as f32).round() as u16
+    } else {
+        (peak / 2).clamp(200, 600) as u16
+    };
+    DXGI_HDR_METADATA_HDR10 {
+        // ITU-R BT.2020 primaries scaled by 50,000 per SMPTE ST.2086 / DXGI spec.
+        RedPrimary: [35400, 14600],
+        GreenPrimary: [8500, 39850],
+        BluePrimary: [6550, 2300],
+        WhitePoint: [15635, 16450],
+        MaxMasteringLuminance: peak * 10_000,
+        MinMasteringLuminance: 50, // 0.005 nits (units of 0.0001 cd/m²)
+        MaxContentLightLevel: peak.min(u16::MAX as u32) as u16,
+        MaxFrameAverageLightLevel: max_fall,
+    }
+}
+
+/// Applies or clears HDR10 static metadata on `swap` via `IDXGISwapChain4::SetHDRMetaData`.
+fn apply_hdr10_metadata(swap: &IDXGISwapChain1, hdr_on: bool, max_lum_nits: f32, max_full_lum_nits: f32) {
+    unsafe {
+        let Ok(sc4) = swap.cast::<IDXGISwapChain4>() else {
+            return;
+        };
+        if hdr_on {
+            let meta = build_hdr10_metadata(max_lum_nits, max_full_lum_nits);
+            let bytes = std::slice::from_raw_parts(
+                &meta as *const DXGI_HDR_METADATA_HDR10 as *const u8,
+                std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+            );
+            if let Err(e) = sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) {
+                crate::log!("SetHDRMetaData(HDR10) ignored: {e:#}");
+            }
+        } else {
+            let _ = sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, None);
+        }
+    }
+}
+
 /// Checks whether the DXGI output currently containing `swap` is running in Windows HDR10 mode
-/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) and returns `(hdr_capable, sdr_white_nits)`.
-fn probe_swap_hdr(swap: &IDXGISwapChain1) -> (bool, f32) {
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) and returns `(hdr_capable, sdr_white_nits, max_lum, max_full_lum)`.
+fn probe_swap_hdr(swap: &IDXGISwapChain1) -> (bool, f32, f32, f32) {
     unsafe {
         let Ok(output) = swap.GetContainingOutput() else {
-            return (false, 200.0);
+            return (false, 200.0, 1000.0, 400.0);
         };
         let Ok(out6) = output.cast::<IDXGIOutput6>() else {
-            return (false, 200.0);
+            return (false, 200.0, 1000.0, 400.0);
         };
         let Ok(desc) = out6.GetDesc1() else {
-            return (false, 200.0);
+            return (false, 200.0, 1000.0, 400.0);
         };
         if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            return (false, 200.0);
+            return (false, 200.0, 1000.0, 400.0);
         }
         let white_nits = output
             .cast::<IDXGIOutput1>()
@@ -398,6 +501,27 @@ fn probe_swap_hdr(swap: &IDXGISwapChain1) -> (bool, f32) {
                 Some((info.sdr_white_scale * 80.0).clamp(80.0, 500.0))
             })
             .unwrap_or(200.0);
-        (true, white_nits)
+        (true, white_nits, desc.MaxLuminance, desc.MaxFullFrameLuminance)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr10_metadata_uses_bt2020_primaries_and_clamps_luminance() {
+        let m = build_hdr10_metadata(1000.0, 450.0);
+        assert_eq!(m.RedPrimary, [35400, 14600]);
+        assert_eq!(m.GreenPrimary, [8500, 39850]);
+        assert_eq!(m.BluePrimary, [6550, 2300]);
+        assert_eq!(m.WhitePoint, [15635, 16450]);
+        assert_eq!(m.MaxMasteringLuminance, 10_000_000);
+        assert_eq!(m.MaxContentLightLevel, 1000);
+        assert_eq!(m.MaxFrameAverageLightLevel, 450);
+
+        let fallback = build_hdr10_metadata(0.0, 0.0);
+        assert_eq!(fallback.MaxContentLightLevel, 1000);
+        assert_eq!(fallback.MaxFrameAverageLightLevel, 500);
     }
 }

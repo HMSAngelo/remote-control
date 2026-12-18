@@ -158,10 +158,14 @@ pub fn subtype(t: &IMFMediaType) -> Option<GUID> {
     unsafe { t.GetGUID(&windows::Win32::Media::MediaFoundation::MF_MT_SUBTYPE).ok() }
 }
 
+/// Media Foundation subtype GUID for AV1 video (`MFVideoFormat_AV1`, FourCC `'AV01'`).
+pub const MFVIDEOFORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl Codec {
@@ -169,6 +173,7 @@ impl Codec {
         match self {
             Codec::H264 => MFVideoFormat_H264,
             Codec::Hevc => MFVideoFormat_HEVC,
+            Codec::Av1 => MFVIDEOFORMAT_AV1,
         }
     }
 
@@ -176,23 +181,26 @@ impl Codec {
         match self {
             Codec::H264 => "H.264",
             Codec::Hevc => "HEVC",
+            Codec::Av1 => "AV1",
         }
     }
 
-    /// The NAL unit type of a header byte.
+    /// The NAL unit type of a header byte (Annex B codecs only; AV1 uses OBU framing).
     pub fn nal_type(self, header: u8) -> u8 {
         match self {
             Codec::H264 => header & 0x1f,
             Codec::Hevc => (header >> 1) & 0x3f,
+            Codec::Av1 => 0,
         }
     }
 
     /// Whether `nal_type` is the first parameter set in front of a key frame
-    /// (SPS for H.264, VPS for HEVC).
+    /// (SPS for H.264, VPS for HEVC; AV1 carries Sequence Header OBU natively).
     pub fn is_stream_header(self, nal_type: u8) -> bool {
         match self {
             Codec::H264 => nal_type == 7,
             Codec::Hevc => nal_type == 32,
+            Codec::Av1 => true,
         }
     }
 
@@ -201,6 +209,7 @@ impl Codec {
         match self {
             Codec::H264 => nal_type == 12,
             Codec::Hevc => nal_type == 38,
+            Codec::Av1 => false,
         }
     }
 }
@@ -251,6 +260,9 @@ pub fn friendly_name(a: &IMFActivate) -> String {
 /// stream in-place, returning the number of bytes removed (start codes included).
 /// Fast path does zero allocations when no filler NAL unit is present.
 pub fn strip_filler_nalus(data: &mut Vec<u8>, codec: Codec) -> usize {
+    if codec == Codec::Av1 {
+        return 0;
+    }
     let b = data.as_slice();
     let mut has_filler = false;
     let mut i = 0;

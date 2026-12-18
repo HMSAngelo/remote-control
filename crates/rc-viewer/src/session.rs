@@ -80,7 +80,13 @@ pub trait Callback: Send + Sync + 'static {
     fn on_gamepad_driver_status(&self, _session_token: u64, _status: i32, _error: &str) {}
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
-    /// `codec`: 0 = H.264, 1 = HEVC
+    /// Host clipboard holds shared file list (`FORMAT_FILES`), serialized as JSON (`{"seq":...,"files":[...]}`).
+    fn on_clipboard_files(&self, _session_token: u64, _seq: u32, _files_json: &str) {}
+    /// Progress or completion event for an active mobile <-> PC file transfer.
+    fn on_file_transfer(&self, _session_token: u64, _transfer_json: &str) {}
+    /// Host primary physical MAC address reported via `Msg::Info` (v1.9+) for Wake-on-LAN auto-save.
+    fn on_host_wol_mac(&self, _session_token: u64, _mac: &str) {}
+    /// `codec`: 0 = H.264, 1 = HEVC, 2 = AV1
     fn on_video_frame(
         &self,
         session_token: u64,
@@ -193,6 +199,8 @@ struct SessionViewState {
     watch_windows: u8,
     adaptive_mode: u8,
     hdr_mode: u8,
+    codec_pref: u8,
+    can_av1: bool,
 }
 
 /// The computer's direct addresses, the own relays and the computer's relays,
@@ -296,6 +304,8 @@ impl ActiveSession {
             watch_windows: watch_windows.min(WIN_WATCH_FULL),
             adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
             hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
+            codec_pref: rc_proto::proto::CODEC_PREF_AUTO,
+            can_av1: false,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
@@ -424,6 +434,10 @@ impl ActiveSession {
                 Msg::SetHdr { mode } => {
                     st.hdr_mode = *mode;
                 }
+                Msg::SetCodecPref { pref, can_av1 } => {
+                    st.codec_pref = *pref;
+                    st.can_av1 = *can_av1;
+                }
                 _ => {}
             }
         }
@@ -436,6 +450,31 @@ impl ActiveSession {
 
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
         let _ = self.clip_tx.send((format, data));
+    }
+
+    pub fn connection(&self) -> Option<Connection> {
+        self.conn.lock().unwrap().clone()
+    }
+
+    pub fn set_av1_supported(&self, can_av1: bool) {
+        let pref = {
+            let mut st = self.view_state.lock().unwrap();
+            if st.can_av1 == can_av1 {
+                return;
+            }
+            st.can_av1 = can_av1;
+            st.codec_pref
+        };
+        let _ = self.ctrl_tx.send(Msg::SetCodecPref { pref, can_av1 });
+    }
+
+    pub fn set_codec_pref(&self, pref: u8) {
+        let can_av1 = {
+            let mut st = self.view_state.lock().unwrap();
+            st.codec_pref = pref;
+            st.can_av1
+        };
+        let _ = self.ctrl_tx.send(Msg::SetCodecPref { pref, can_av1 });
     }
 
     /// Monitor reports caused by a preliminary focus command are not preferences.
@@ -1306,7 +1345,7 @@ async fn run_session(
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
                 }
-                let codec = if d.header.hevc { 1 } else { 0 };
+                let codec = d.header.codec_id();
                 cb_frame.on_video_frame_hdr(
                     token,
                     codec,
@@ -1357,6 +1396,7 @@ async fn run_session(
     let mut connected_notified = false;
     let mut touch_supported = false;
     let mut stream_ext_supported = false;
+    let mut codec_pref_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1413,6 +1453,7 @@ async fn run_session(
         match ev {
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
             LoopEvent::Outbound(Some(Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. })) if !stream_ext_supported => {}
+            LoopEvent::Outbound(Some(Msg::SetCodecPref { .. })) if !codec_pref_supported => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1483,6 +1524,7 @@ async fn run_session(
                 cb.on_touch_capability(token, false);
                 cb.on_hdr_state(token, false, false);
                 stream_ext_supported = false;
+                codec_pref_supported = false;
                 gamepad_dgram_supported.store(false, Ordering::Release);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
@@ -1594,6 +1636,18 @@ async fn run_session(
                         let vs = peer.view_state.lock().unwrap().clone();
                         let _ = tasks.out_tx.send(Msg::AdaptiveBitrate { mode: vs.adaptive_mode });
                         let _ = tasks.out_tx.send(Msg::SetHdr { mode: vs.hdr_mode });
+                    }
+                    if s.codec_pref_supported && !codec_pref_supported {
+                        codec_pref_supported = true;
+                        let vs = peer.view_state.lock().unwrap().clone();
+                        let _ = tasks.out_tx.send(Msg::SetCodecPref { pref: vs.codec_pref, can_av1: vs.can_av1 });
+                    }
+                    if let Some(mac) = s.host_wol_mac {
+                        let mac_str = format!(
+                            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                        );
+                        cb.on_host_wol_mac(token, &mac_str);
                     }
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
@@ -1870,6 +1924,7 @@ async fn run_session(
         connected_notified = false;
         touch_supported = false;
         stream_ext_supported = false;
+        codec_pref_supported = false;
         cb.on_hdr_state(token, false, false);
     }
 
@@ -1936,7 +1991,7 @@ fn flush_takeover_ctrl(
                 pending_select_monitor = Some(index);
             }
             Msg::RequestKeyframe => resync_keyframe = true,
-            Msg::Throttle { .. } | Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. } => {}
+            Msg::Throttle { .. } | Msg::AdaptiveBitrate { .. } | Msg::SetHdr { .. } | Msg::SetCodecPref { .. } => {}
             other => {
                 let _ = out_tx.send(other);
             }
@@ -2092,7 +2147,7 @@ mod tests {
     fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
         let q = FrameQueue::new();
         let picture = |frame, key| Delivered {
-            header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, hdr: false, width: 64, height: 48, host_us: 0 },
+            header: rc_proto::proto::FrameHeader { key, hevc: false, av1: false, yuv444: false, hdr: false, width: 64, height: 48, host_us: 0 },
             data: bytes::Bytes::new(),
             complete_at: Instant::now(),
             frame,
@@ -2155,6 +2210,8 @@ mod tests {
                 watch_windows: WIN_WATCH_FULL,
                 adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
                 hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
+                can_av1: false,
+                codec_pref: rc_proto::proto::CODEC_PREF_AUTO,
             })),
             lobby,
             vdisplay: VdisplayHook {
@@ -2426,6 +2483,8 @@ mod tests {
                 watch_windows: 1,
                 adaptive_mode: rc_proto::proto::ADAPTIVE_BALANCED,
                 hdr_mode: rc_proto::proto::HDR_MODE_AUTO,
+                can_av1: false,
+                codec_pref: rc_proto::proto::CODEC_PREF_AUTO,
             })),
             lobby,
             vdisplay: VdisplayHook {

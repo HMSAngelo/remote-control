@@ -100,9 +100,9 @@ fn decode_batch(
     let mut newest = None;
     for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
-        // Frames from the old HEVC stream can arrive until the new Hello takes effect.
-        if state.prefer_software && f.header.hevc { continue; }
-        let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
+        // Frames from the old HEVC/AV1 stream can arrive until the new Hello/SetCodecPref takes effect.
+        if state.prefer_software && (f.header.hevc || f.header.av1) { continue; }
+        let codec = if f.header.av1 { Codec::Av1 } else if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444 || d.4 != f.header.hdr) {
             if !f.header.key {
                 maybe_request_key(sh, last_key_req, Instant::now());
@@ -126,6 +126,11 @@ fn decode_batch(
                         if let Some(reason) = gpu.device_removed_reason() {
                             log!("decoder init ({}x{} {codec:?}) failed on lost device ({reason}): {hw_err:#}; rebuilding renderer", size.0, size.1);
                             state.needs_rebuild = true;
+                            break;
+                        }
+                        if f.header.av1 {
+                            log!("hardware AV1 decoder init failed ({hw_err:#}); stepping down to HEVC/H.264");
+                            crate::quality::disable_viewer_av1();
                             break;
                         }
                         log!(
@@ -190,7 +195,15 @@ fn decode_batch(
                     state.needs_rebuild = true;
                     break;
                 }
+                if f.header.av1 && state.hw_decode_fails >= 2 {
+                    log!("hardware AV1 decoder failed; stepping down to HEVC/H.264");
+                    crate::quality::disable_viewer_av1();
+                    state.hw_decode_fails = 0;
+                    maybe_request_key(sh, last_key_req, Instant::now());
+                    continue;
+                }
                 if state.note_decode_err() {
+                    crate::quality::disable_viewer_av1();
                     require_h264(&sh.caps);
                     log!(
                         "hardware decoder failed {} consecutive times; switching to software decoder",
@@ -226,6 +239,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
     log!("decoding on {}", gpu.name);
     let mut dstate = DecodeState::default();
     if gpu.is_warp {
+        crate::quality::set_viewer_can_av1(false);
         require_h264(&sh.caps);
         dstate.prefer_software = true;
         dstate.use_warp = true;

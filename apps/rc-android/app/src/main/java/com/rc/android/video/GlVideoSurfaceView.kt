@@ -1551,8 +1551,16 @@ class GlVideoSurfaceView(
         onDecoderSurfaceDestroyed = onDecoderSurfaceDestroyed,
     )
 
+    private var targetFps: Int = 0
+
     init {
         holder.addCallback(this)
+    }
+
+    fun setTargetFrameRate(fps: Int) {
+        if (targetFps == fps) return
+        targetFps = fps
+        applySurfaceFrameRate(holder.surface, fps)
     }
 
     fun updateRenderParams(
@@ -1586,6 +1594,7 @@ class GlVideoSurfaceView(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        applySurfaceFrameRate(holder.surface, targetFps)
         renderer.start(holder.surface, width, height)
     }
 
@@ -1679,5 +1688,25 @@ class GlVideoTextureView(
         renderer.stop()
         windowSurface?.release()
         windowSurface = null
+    }
+}
+
+internal fun applySurfaceFrameRate(surface: Surface?, fps: Int) {
+    if (surface == null || !surface.isValid || fps <= 0) return
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+        runCatching {
+            surface.setFrameRate(
+                fps.toFloat(),
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ALWAYS,
+            )
+        }
+    } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+        runCatching {
+            surface.setFrameRate(
+                fps.toFloat(),
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+            )
+        }
     }
 }

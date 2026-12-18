@@ -103,9 +103,13 @@ pub const TIMEOUT_RECONNECT_GRACE: Duration = Duration::from_secs(4);
 /// Older hosts ignore this mode (like 0); the Hello wire layout is unchanged.
 pub(crate) const PRIVACY_CUSTOM_ONLY: u8 = 3;
 
+/// Prefer the controller's screen in privacy mode without enabling headless auto creation.
+/// Older peers ignore this mode; no new bytes are added to the Hello.
+pub(crate) const PRIVACY_FOLLOW_ONLY: u8 = 4;
+
 pub(crate) fn preferred_spec(hello: &VdisplayHello) -> Option<VdisplaySpec> {
     match hello.auto_mode {
-        1 => Some(hello.auto_spec),
+        1 | PRIVACY_FOLLOW_ONLY => Some(hello.auto_spec),
         2 | PRIVACY_CUSTOM_ONLY => Some(hello.saved_spec),
         _ => None,
     }

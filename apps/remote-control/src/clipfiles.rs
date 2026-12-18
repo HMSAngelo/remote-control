@@ -187,6 +187,225 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 // ---- Serving: the side that copied ----
 
+/// Maximum single file upload size accepted over `STREAM_FILE_PUSH` (4 GiB).
+const MAX_UPLOAD_BYTES: u64 = 4u64 << 30;
+const UPLOAD_SUBDIR: &str = "RemoteControl";
+
+/// Sanitizes an untrusted client-supplied file name into a safe single Windows filename.
+pub fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    while cleaned.ends_with(['.', ' ']) {
+        cleaned.pop();
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "upload.bin".to_string();
+    }
+    // Windows reserves these names with or without an extension.
+    let root = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(root.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|p| root.strip_prefix(p).is_some_and(|suffix|
+            matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")))
+    {
+        return "upload.bin".to_string();
+    }
+    // Truncate long names on a UTF-8 boundary.
+    let mut out = trimmed.to_string();
+    if out.len() > 200 {
+        let mut end = 200;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+/// Picks a non-colliding file path inside `dir` for `filename` (`name.ext`, `name (1).ext`, ...).
+pub fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let clean = sanitize_upload_filename(filename);
+    let first = dir.join(&clean);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(&clean);
+    let stem = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("file");
+    let ext = p.extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    for i in 1..10_000u32 {
+        let cand = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let path = dir.join(cand);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{stem}-{}", std::process::id()))
+}
+
+fn host_upload_dir(service: bool) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let home = crate::term_proc::home(service)?;
+    #[cfg(not(windows))]
+    let home = {
+        let _ = service;
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("no HOME directory"))?
+    };
+    Ok(home.join("Downloads").join(UPLOAD_SUBDIR))
+}
+
+async fn send_push_reply(send: &mut SendStream, ok: bool, text: &str) -> Result<()> {
+    let bytes = text.as_bytes();
+    let len = (bytes.len().min(4096)) as u32;
+    let mut msg = Vec::with_capacity(5 + len as usize);
+    msg.push(if ok { 0 } else { 1 });
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(&bytes[..len as usize]);
+    send.write_all(&msg).await?;
+    send.finish()?;
+    Ok(())
+}
+
+/// Receives a file pushed directly from the remote controller (`STREAM_FILE_PUSH`)
+/// and saves it into the active user's `Downloads\RemoteControl\` folder.
+pub async fn receive_pushed_file(mut send: SendStream, mut recv: RecvStream, service: bool) -> Result<(PathBuf, u64)> {
+    let res: Result<(PathBuf, u64)> = async {
+        let mut head_len = [0u8; 4];
+        tokio::time::timeout(READ_TIMEOUT, recv.read_exact(&mut head_len)).await??;
+        let name_len = u32::from_be_bytes(head_len) as usize;
+        if name_len == 0 || name_len > 1024 {
+            bail!("invalid upload filename length {name_len}");
+        }
+        let mut name_buf = vec![0u8; name_len];
+        tokio::time::timeout(READ_TIMEOUT, recv.read_exact(&mut name_buf)).await??;
+        let raw_name = String::from_utf8(name_buf).context("upload filename must be valid UTF-8")?;
+        let mut size_buf = [0u8; 8];
+        tokio::time::timeout(READ_TIMEOUT, recv.read_exact(&mut size_buf)).await??;
+        let file_size = u64::from_be_bytes(size_buf);
+        if file_size > MAX_UPLOAD_BYTES {
+            bail!("file too large ({} MB > {} MB)", file_size >> 20, MAX_UPLOAD_BYTES >> 20);
+        }
+
+        let safe_name = sanitize_upload_filename(&raw_name);
+        let (final_path, tmp_path, mut file) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf, std::fs::File)> {
+            let task = || -> Result<(PathBuf, PathBuf, std::fs::File)> {
+                let dir = host_upload_dir(service)?;
+                std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+                let dest = unique_dest_path(&dir, &safe_name);
+                let nonce = getrandom::u64().map_err(|e| anyhow!("upload nonce: {e}"))?;
+                let tmp = dir.join(format!(".rc-{nonce:016x}.part"));
+                let f = std::fs::File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+                Ok((dest, tmp, f))
+            };
+            #[cfg(windows)]
+            {
+                crate::term_proc::as_user_with(service, false, task)?
+            }
+            #[cfg(not(windows))]
+            {
+                task()
+            }
+        })
+        .await??;
+
+        let write_res: Result<()> = async {
+            use std::io::Write as _;
+            let mut left = file_size;
+            while left > 0 {
+                let want = CHUNK.min(left as usize);
+                match tokio::time::timeout(READ_TIMEOUT, recv.read_chunk(want)).await? {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if chunk.len() as u64 > left {
+                            bail!("sender exceeded declared size {file_size}");
+                        }
+                        left -= chunk.len() as u64;
+                        let (mut f, data) = (file, chunk);
+                        file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+                            f.write_all(&data)?;
+                            Ok(f)
+                        })
+                        .await??;
+                    }
+                    Ok(None) => bail!("upload ended with {left} of {file_size} bytes remaining"),
+                    Err(e) => return Err(anyhow!(e)),
+                }
+            }
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                file.flush()?;
+                drop(file);
+                Ok(())
+            })
+            .await??;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = write_res {
+            let clean_tmp = tmp_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                {
+                    let _ = crate::term_proc::as_user_with(service, false, || std::fs::remove_file(&clean_tmp));
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::fs::remove_file(&clean_tmp);
+                }
+            })
+            .await;
+            return Err(e);
+        }
+
+        tokio::task::spawn_blocking({
+            let dst = final_path.clone();
+            move || -> Result<()> {
+                let commit = || -> Result<()> {
+                    // Never replace a file created after choosing the destination.
+                    #[cfg(windows)]
+                    let result = {
+                        use std::os::windows::ffi::OsStrExt;
+                        use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
+                        let src: Vec<u16> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
+                        let dst: Vec<u16> = dst.as_os_str().encode_wide().chain([0]).collect();
+                        unsafe { MoveFileW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr())) }
+                    };
+                    #[cfg(not(windows))]
+                    let result = std::fs::hard_link(&tmp_path, &dst);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    result.with_context(|| format!("save {}", dst.display()))
+                };
+                #[cfg(windows)]
+                return crate::term_proc::as_user_with(service, false, commit)?;
+                #[cfg(not(windows))]
+                return commit();
+            }
+        }).await??;
+
+        Ok((final_path, file_size))
+    }
+    .await;
+
+    match &res {
+        Ok((path, _)) => {
+            let _ = send_push_reply(&mut send, true, &path.to_string_lossy()).await;
+        }
+        Err(e) => {
+            let _ = send_push_reply(&mut send, false, &format!("{e:#}")).await;
+        }
+    }
+    res
+}
+
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
 pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
@@ -734,5 +953,28 @@ mod tests {
         narrow.extend(b"C:\\a\0\0");
         assert_eq!(dropfiles_paths(&narrow), vec![PathBuf::from(r"C:\a")]);
         assert!(dropfiles_paths(&b[..10]).is_empty());
+    }
+
+    #[test]
+    fn sanitize_and_unique_dest_path_behave_safely() {
+        assert_eq!(sanitize_upload_filename("../../evil:name?.txt"), "evilname.txt");
+        assert_eq!(sanitize_upload_filename(r"C:\Users\Alice\Photos\vacation.jpg"), "vacation.jpg");
+        assert_eq!(sanitize_upload_filename("..."), "upload.bin");
+        assert_eq!(sanitize_upload_filename("CoM¹.txt"), "upload.bin");
+        assert_eq!(sanitize_upload_filename("NUL.tar.gz"), "upload.bin");
+        assert_eq!(sanitize_upload_filename("测试文档 .pdf."), "测试文档 .pdf");
+
+        let root = std::env::temp_dir().join(format!("rc-upload-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let p0 = unique_dest_path(&root, "report.pdf");
+        assert_eq!(p0, root.join("report.pdf"));
+        std::fs::write(&p0, b"1").unwrap();
+        let p1 = unique_dest_path(&root, "report.pdf");
+        assert_eq!(p1, root.join("report (1).pdf"));
+        std::fs::write(&p1, b"2").unwrap();
+        let p2 = unique_dest_path(&root, "report.pdf");
+        assert_eq!(p2, root.join("report (2).pdf"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

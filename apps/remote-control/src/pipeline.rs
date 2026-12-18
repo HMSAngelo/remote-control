@@ -100,8 +100,12 @@ pub struct PipeShared {
     pub viewer_hdr_ext: AtomicBool,
     /// True when the active host display is in HDR (FP16 scRGB) mode.
     pub host_hdr: AtomicBool,
-    /// True when the active video stream is 10-bit HDR10 (HEVC Main10 / P010 / PQ BT.2020).
+    /// True when the active video stream is 10-bit HDR10 (HEVC Main10 / AV1 10-bit / P010 / PQ BT.2020).
     pub streaming_hdr: AtomicBool,
+    /// True when a v1.9+ viewer advertised hardware AV1 decoding via `Msg::SetCodecPref`.
+    pub viewer_av1: AtomicBool,
+    /// Viewer-selected codec preference (`proto::CODEC_PREF_*`).
+    pub codec_pref: AtomicU8,
     /// Optional lightweight capture FPS cap from `Msg::Throttle` (`0` = full
     /// chosen fps, `>0` = throttle pacing without rebuilding the encoder).
     pub throttle_fps: AtomicU8,
@@ -137,6 +141,8 @@ impl Default for PipeShared {
             viewer_hdr_ext: AtomicBool::new(false),
             host_hdr: AtomicBool::new(false),
             streaming_hdr: AtomicBool::new(false),
+            viewer_av1: AtomicBool::new(false),
+            codec_pref: AtomicU8::new(crate::proto::CODEC_PREF_AUTO),
             throttle_fps: AtomicU8::new(0),
             viewer_away: AtomicBool::new(false),
             target_window: AtomicU64::new(0),
@@ -764,6 +770,8 @@ struct RateQuirks {
     dies: bool,
     /// The HEVC encoder failed: H.264 for the rest of the session.
     no_hevc: bool,
+    /// The AV1 encoder failed: skip AV1 for the rest of the session.
+    no_av1: bool,
     /// HEVC encode failures so far; a single slow frame (sync timeout) gets a
     /// fresh HEVC encoder before H.264 takes over for good.
     hevc_failures: u32,
@@ -966,6 +974,8 @@ fn new_hw_encoder(
     bitrate: u32,
     yuv444: bool,
     hdr: bool,
+    viewer_av1: bool,
+    codec_pref: u8,
 ) -> Result<Encoder> {
     let make = |codec, hdr_flag| {
         let opts = EncOptions { codec, yuv444, hdr: hdr_flag, ..cfg.enc };
@@ -976,13 +986,35 @@ fn new_hw_encoder(
         e.rekeys_on_rate_change |= quirks.rekeys;
         return Ok(e);
     }
+    let want_av1 = cfg.hevc
+        && viewer_av1
+        && !quirks.no_av1
+        && matches!(codec_pref, crate::proto::CODEC_PREF_AUTO | crate::proto::CODEC_PREF_AV1);
+    let want_hevc = cfg.hevc && !quirks.no_hevc && codec_pref != crate::proto::CODEC_PREF_H264;
     if hdr {
+        if want_av1 && let Some(name) = crate::encode::encoder_name(gpu.luid, Codec::Av1) {
+            match make(Codec::Av1, true) {
+                Ok(mut e) => {
+                    e.rekeys_on_rate_change |= quirks.rekeys;
+                    return Ok(e);
+                }
+                Err(e) => log!("{name} (HDR10): {e:#}; trying HEVC HDR10"),
+            }
+        }
         let mut e = make(Codec::Hevc, true)?;
         e.rekeys_on_rate_change |= quirks.rekeys;
         return Ok(e);
     }
-    let hevc = cfg.hevc && !quirks.no_hevc;
-    if let Some(name) = crate::encode::encoder_name(gpu.luid, Codec::Hevc).filter(|n| hevc && hevc_trusted(n)) {
+    if want_av1 && let Some(name) = crate::encode::encoder_name(gpu.luid, Codec::Av1) {
+        match make(Codec::Av1, false) {
+            Ok(mut e) => {
+                e.rekeys_on_rate_change |= quirks.rekeys;
+                return Ok(e);
+            }
+            Err(e) => log!("{name}: {e:#}; falling back to HEVC/H.264"),
+        }
+    }
+    if let Some(name) = crate::encode::encoder_name(gpu.luid, Codec::Hevc).filter(|n| want_hevc && hevc_trusted(n)) {
         match make(Codec::Hevc, false) {
             Ok(mut e) => {
                 e.rekeys_on_rate_change |= quirks.rekeys;
@@ -1073,10 +1105,12 @@ impl EncodeBridge {
         bitrate: u32,
         yuv444: bool,
         hdr: bool,
+        viewer_av1: bool,
+        codec_pref: u8,
     ) -> Result<Encoder> {
         match self {
-            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444, hdr),
-            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false),
+            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444, hdr, viewer_av1, codec_pref),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false, viewer_av1, codec_pref),
             EncodeBridge::Software { .. } => Encoder::new_software(w, h, fps, bitrate),
         }
     }
@@ -1170,18 +1204,20 @@ fn open_encoder_with_fallback(
     bitrate: u32,
     yuv444: bool,
     hdr: bool,
+    viewer_av1: bool,
+    codec_pref: u8,
 ) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
     if yuv444 {
-        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true, false)?;
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true, false, viewer_av1, codec_pref)?;
         return Ok((enc, EncodeBridge::Direct, (w, h)));
     }
     if hdr {
-        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, true)?;
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, true, viewer_av1, codec_pref)?;
         let pic_size = enc.preferred_input_size().unwrap_or((w, h));
         return Ok((enc, EncodeBridge::Direct, pic_size));
     }
     if !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) {
-        match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, false) {
+        match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false, false, viewer_av1, codec_pref) {
             Ok(enc) => {
                 let pic_size = enc.preferred_input_size().unwrap_or((w, h));
                 return Ok((enc, EncodeBridge::Direct, pic_size));
@@ -1198,7 +1234,7 @@ fn open_encoder_with_fallback(
                 continue;
             }
         };
-        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false) {
+        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false, false, viewer_av1, codec_pref) {
             Ok(e) => e,
             Err(e) => {
                 log!("fallback encoder on {} failed: {e:#}", alt_gpu.name);
@@ -1433,23 +1469,29 @@ fn stream(
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut can444 = !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) && cfg.viewer444 && !quirks.no_hevc && !quirks.no_444 && cap.rotation == 0 && can_encode_444(gpu);
     let yuv444 = can444 && quality.yuv444;
+    let viewer_av1 = sh.viewer_av1.load(Ordering::Acquire);
+    let codec_pref = sh.codec_pref.load(Ordering::Acquire);
+    let host_has_av1 = !gpu.is_warp && !quirks.no_av1 && crate::encode::encoder_name(gpu.luid, Codec::Av1).is_some();
     let host_hdr = cap.fp16 && cap.hdr_info.hdr_enabled;
     let hdr_mode = sh.hdr_mode.load(Ordering::Acquire);
+    let can_hdr_codec = (viewer_av1 && host_has_av1 && matches!(codec_pref, crate::proto::CODEC_PREF_AUTO | crate::proto::CODEC_PREF_AV1))
+        || (codec_pref != crate::proto::CODEC_PREF_H264
+            && !quirks.no_hevc
+            && crate::encode::encoder_name(gpu.luid, Codec::Hevc).is_some_and(|n| hevc_trusted(&n) && !n.contains("Intel")));
     let want_hdr = host_hdr
         && hdr_mode != crate::proto::HDR_MODE_OFF
         && !yuv444
         && cfg.hevc
-        && !quirks.no_hevc
         && !quirks.no_hdr10
         && !gpu.is_warp
         && !quirks.failed_encoders.contains(&gpu.luid)
         && cap.rotation == 0
-        && crate::encode::encoder_name(gpu.luid, Codec::Hevc).is_some_and(|n| hevc_trusted(&n) && !n.contains("Intel"));
+        && can_hdr_codec;
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
     let (mut enc, mut bridge, (pic_w, pic_h)) =
-        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444, want_hdr) {
+        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444, want_hdr, viewer_av1, codec_pref) {
             Err(e) if yuv444 => {
                 log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
                 quirks.no_444 = true;
@@ -1568,7 +1610,22 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: baseline_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported: true },
+        streaming: Streaming {
+            fps: fps.min(255) as u8,
+            max_kbps: baseline_bps / 1000,
+            can444,
+            yuv444,
+            detached_display_supported: true,
+            private_primary_switch: true,
+            multi_touch_supported: false,
+            host_mac: false,
+            gamepad_dgram_supported: false,
+            stream_ext_supported: true,
+            av1_supported: host_has_av1,
+            file_push_supported: false,
+            codec_pref_supported: true,
+            host_wol_mac: None,
+        },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {
@@ -1862,7 +1919,7 @@ fn stream(
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444, enc.hdr)?;
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444, enc.hdr, viewer_av1, codec_pref)?;
                     no_output_since = None;
                     inflight = None;
                 } else if let Some(top) =
@@ -1875,7 +1932,7 @@ fn stream(
                     // rate. Room for twice the rate, so a climbing rate needs few of them.
                     let room = (rate as u64 * 2).min(max_bps as u64) as u32;
                     log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444, enc.hdr)?;
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444, enc.hdr, viewer_av1, codec_pref)?;
                     if room > rate {
                         enc.set_bitrate(rate);
                     }
@@ -2022,6 +2079,11 @@ fn stream(
                 quirks.no_hdr10 = true;
                 return Ok(Next::Picture);
             }
+            Err(err) if enc.format == Codec::Av1 => {
+                log!("AV1 encoder failed ({err:#}); falling back to HEVC/H.264 for this session");
+                quirks.no_av1 = true;
+                return Ok(Next::Picture);
+            }
             Err(err) if enc.format == Codec::Hevc => {
                 quirks.hevc_failures += 1;
                 if frames != 0 && quirks.hevc_failures < HEVC_TRIES {
@@ -2037,7 +2099,7 @@ fn stream(
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
                 drop(enc);
-                enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false, false) {
+                enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false, false, viewer_av1, codec_pref) {
                     Err(e) if frames == 0 && bridge.reject_first(gpu, &mut quirks.failed_encoders) => {
                         log!("same-adapter H.264 initialization failed ({e:#}); trying the next encoder");
                         return Ok(Next::Picture);
@@ -2073,7 +2135,7 @@ fn stream(
                 inflight = None;
                 tried = true;
                 let prev_bitrate = enc.bitrate;
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444, enc.hdr)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444, enc.hdr, viewer_av1, codec_pref)?;
                 if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                     return Ok(Next::Picture);
                 }
@@ -2122,7 +2184,8 @@ fn stream(
             last_refine_bytes = 0;
         }
         let hevc = enc.format == Codec::Hevc;
-        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, hdr: enc.hdr, width: w as u16, height: h as u16, host_us };
+        let av1 = enc.format == Codec::Av1;
+        let hdr = FrameHeader { key: e.key, hevc, av1, yuv444: enc.yuv444, hdr: enc.hdr, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
         if recovery.deadline.is_some() && sh.output.permits(generation) && !tx.is_paused() {
             *recovery = Recovery::default();
@@ -2222,7 +2285,7 @@ mod tests {
         }
         for size in [(320,192), (192,320)] {
             let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false)?;
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false, false, crate::proto::CODEC_PREF_AUTO)?;
             assert!(matches!(bridge, EncodeBridge::Software { .. }));
             assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
         }
@@ -2239,7 +2302,7 @@ mod tests {
         let mut quirks = RateQuirks::default();
         loop {
             let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false)?;
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false, false, false, crate::proto::CODEC_PREF_AUTO)?;
             if matches!(bridge, EncodeBridge::Software { .. }) {
                 anyhow::ensure!(!quirks.failed_encoders.is_empty(), "hardware adapters present but no H.264 bridge opened");
                 assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;

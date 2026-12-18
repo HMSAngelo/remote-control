@@ -68,12 +68,16 @@ impl Decoder {
     pub fn new_with_hdr(device: &ID3D11Device, width: u32, height: u32, codec: Codec, prefer_p010: bool) -> Result<Decoder> {
         mf::init_thread()?;
         unsafe {
-            let mft = create_mft(codec)?;
+            let mft = create_mft(codec, true)?;
             let attrs = mft.GetAttributes()?;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
                 bail!("the {} decoder cannot use D3D11", codec.name());
             }
-            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            if codec == Codec::Av1 {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            } else {
+                attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            }
             let mgr = mf::attach_device(&mft, device)?;
             set_input_type(&mft, width, height, codec)?;
             let mut d = Decoder {
@@ -96,7 +100,7 @@ impl Decoder {
     pub fn new_software(gpu: &Gpu, width: u32, height: u32, codec: Codec) -> Result<Decoder> {
         mf::init_thread()?;
         unsafe {
-            let mft = create_mft(codec)?;
+            let mft = create_mft(codec, false)?;
             if let Ok(attrs) = mft.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
@@ -396,10 +400,11 @@ impl Drop for Decoder {
     }
 }
 
-/// The decoder Windows has for `codec`, best first. For HEVC that is the one
-/// from the "HEVC Video Extensions" package (Microsoft Store); without the
-/// package there is none.
-fn create_mft(codec: Codec) -> Result<IMFTransform> {
+/// The decoder Windows has for `codec`, best first. For HEVC / AV1 that is the
+/// one from Microsoft Store ("HEVC Video Extensions" / "AV1 Video Extension").
+/// When `require_d3d11` is true, prefers an MFT that advertises `MF_SA_D3D11_AWARE`
+/// so software-only MFTs never shadow hardware AV1/HEVC decoders.
+fn create_mft(codec: Codec, require_d3d11: bool) -> Result<IMFTransform> {
     if codec == Codec::H264 {
         return unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }.context("H.264 decoder");
     }
@@ -407,7 +412,23 @@ fn create_mft(codec: Codec) -> Result<IMFTransform> {
     let mut err = anyhow::anyhow!("no {} decoder installed", codec.name());
     for a in &list {
         match unsafe { a.ActivateObject::<IMFTransform>() } {
-            Ok(m) => return Ok(m),
+            Ok(m) => {
+                if require_d3d11 {
+                    let d3d11_ok = unsafe {
+                        m.GetAttributes().ok().and_then(|at| at.GetUINT32(&MF_SA_D3D11_AWARE).ok()).unwrap_or(0) != 0
+                    };
+                    if !d3d11_ok {
+                        unsafe {
+                            if let Ok(s) = m.cast::<IMFShutdown>() {
+                                let _ = s.Shutdown();
+                            }
+                        }
+                        err = anyhow::anyhow!("{} decoder {} does not support D3D11", codec.name(), mf::friendly_name(a));
+                        continue;
+                    }
+                }
+                return Ok(m);
+            }
             Err(e) => err = anyhow::Error::from(e).context(format!("{} decoder {}", codec.name(), mf::friendly_name(a))),
         }
     }

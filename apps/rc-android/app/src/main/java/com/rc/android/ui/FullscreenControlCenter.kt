@@ -143,6 +143,13 @@ internal fun FullscreenControlCenterPopover(
     onSetExtendedDisplayEdge: (ExtendedDisplayEdge) -> Unit = {},
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetTouchpadSensitivity: (Float) -> Unit,
+    onSetTouchpadScrollSpeed: (Float) -> Unit,
+    onSetLowLatencyAudio: (Boolean) -> Unit,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit,
+    onSyncClipboardNow: () -> Unit,
+    onDownloadClipboardFile: (com.rc.android.model.RemoteClipFileItem) -> Unit,
+    onPickFilesToUpload: () -> Unit,
     hasPhysicalKeyboard: Boolean = false,
     onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
@@ -241,6 +248,13 @@ internal fun FullscreenControlCenterPopover(
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         onSetTouchpadRotation = onSetTouchpadRotation,
                         onSetNaturalScroll = onSetNaturalScroll,
+                        onSetTouchpadSensitivity = onSetTouchpadSensitivity,
+                        onSetTouchpadScrollSpeed = onSetTouchpadScrollSpeed,
+                        onSetLowLatencyAudio = onSetLowLatencyAudio,
+                        onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
+                        onSyncClipboardNow = onSyncClipboardNow,
+                        onDownloadClipboardFile = onDownloadClipboardFile,
+                        onPickFilesToUpload = onPickFilesToUpload,
                         hasPhysicalKeyboard = hasPhysicalKeyboard,
                         onSetShowScrollWheel = onSetShowScrollWheel,
                         onSetMoonlightShortcuts = onSetMoonlightShortcuts,
@@ -348,6 +362,13 @@ private fun ControlCenterRootPage(
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onSetTouchpadRotation: (TouchpadRotation) -> Unit = {},
     onSetNaturalScroll: (Boolean) -> Unit = {},
+    onSetTouchpadSensitivity: (Float) -> Unit,
+    onSetTouchpadScrollSpeed: (Float) -> Unit,
+    onSetLowLatencyAudio: (Boolean) -> Unit,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit,
+    onSyncClipboardNow: () -> Unit,
+    onDownloadClipboardFile: (com.rc.android.model.RemoteClipFileItem) -> Unit,
+    onPickFilesToUpload: () -> Unit,
     hasPhysicalKeyboard: Boolean = false,
     onSetShowScrollWheel: (Boolean) -> Unit = {},
     onSetMoonlightShortcuts: (Boolean) -> Unit = {},
@@ -608,8 +629,44 @@ private fun ControlCenterRootPage(
             onCheckedChange = onSetNaturalScroll,
         )
 
+        val multipliers = listOf(50, 75, 100, 125, 150, 175, 200)
+        P2SectionLabel(if (s.isEn) "Touchpad pointer speed" else "触控板移动速度")
+        P2SegmentedBar(multipliers.map { it to "${it}%" }, (state.touchpadSensitivity * 100).toInt(),
+            compactText = true, onSelect = { onSetTouchpadSensitivity(it / 100f) })
+        P2SectionLabel(if (s.isEn) "Touchpad scroll speed" else "触控板滚动速度")
+        P2SegmentedBar(multipliers.map { it to "${it}%" }, (state.touchpadScrollSpeed * 100).toInt(),
+            compactText = true, onSelect = { onSetTouchpadScrollSpeed(it / 100f) })
         P2MenuSep()
+        P2ToggleRow(
+            title = if (s.isEn) "Low-latency audio" else "低延迟音频",
+            subtitle = if (s.isEn) "Smaller buffer; turn off if audio breaks up" else "减小缓冲；若声音断续请关闭",
+            checked = state.lowLatencyAudio,
+            onCheckedChange = onSetLowLatencyAudio,
+        )
+        P2ToggleRow(
+            title = if (s.isEn) "Sync text clipboard" else "双向同步文本剪贴板",
+            subtitle = if (s.isEn) "Copies text to and from the connected computer" else "与当前连接的电脑互传复制的文本",
+            checked = state.clipboardSyncEnabled,
+            onCheckedChange = onSetClipboardSyncEnabled,
+        )
+        P2ActionRow(if (s.isEn) "Send current clipboard text" else "发送当前剪贴板文本", onClick = onSyncClipboardNow)
+        P2ActionRow(if (s.isEn) "Send files to PC" else "发送文件到电脑", onClick = onPickFilesToUpload)
+        state.remoteClipboardFiles.filterNot { it.dir }.take(30).forEach { file ->
+            P2ActionRow(
+                title = file.rel,
+                trailingText = if (s.isEn) "Save" else "保存",
+                onClick = { onDownloadClipboardFile(file) },
+            )
+        }
+        state.activeFileTransfer?.let { t ->
+            Text(
+                text = if (t.status == "progress") "${t.name} · ${t.doneBytes} / ${t.totalBytes} B"
+                    else "${t.name} · ${t.detail.ifBlank { t.status }}",
+                color = Color.White, fontSize = 12.sp,
+            )
+        }
 
+        P2MenuSep()
         P2ToggleRow(
             title = if (s.isEn) "Moonlight Keyboard Shortcuts" else "Moonlight 键盘快捷键",
             subtitle = if (s.isEn) {
@@ -972,6 +1029,13 @@ private fun ControlCenterQualityPage(
     Column(modifier = Modifier.fillMaxWidth()) {
         P2SubHeader(title = s.fsNavQualityTitle, onBack = onBack)
 
+        P2SectionLabel(if (s.isEn) "Video codec (preference)" else "视频编码偏好")
+        val codecs = com.rc.android.model.CodecPref.entries
+        P2SegmentedBar(
+            options = codecs.map { it.ordinal to if (it.ordinal == 0) s.fsAuto else it.name.uppercase() },
+            selectedValue = q.codecPref.ordinal,
+            onSelect = { index -> onUpdateQuality { it.copy(codecPref = codecs[index]) } },
+        )
         P2SectionLabel(s.fsResolution)
         P2SegmentedBar(
             options = resOptions,

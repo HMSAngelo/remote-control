@@ -524,6 +524,54 @@ impl Callback for JniCallback {
             );
         });
     }
+
+    fn on_clipboard(&self, token: u64, format: u8, data: &[u8]) {
+        if format != rc_viewer::clipboard::FORMAT_TEXT {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(data) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.with_env(|env, obj| {
+            if let Ok(js) = env.new_string(text) {
+                let _ = env.call_method(
+                    obj,
+                    "onClipboardText",
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
+                );
+            }
+        });
+    }
+
+    fn on_clipboard_files(&self, token: u64, _seq: u32, files_json: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(js) = env.new_string(files_json) {
+                let _ = env.call_method(
+                    obj,
+                    "onClipboardFiles",
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
+                );
+            }
+        });
+    }
+
+    fn on_file_transfer(&self, token: u64, transfer_json: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(js) = env.new_string(transfer_json) {
+                let _ = env.call_method(
+                    obj,
+                    "onFileTransferState",
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
+                );
+            }
+        });
+    }
 }
 
 fn jstr(env: &mut JNIEnv<'_>, s: JString<'_>) -> String {
@@ -1033,6 +1081,118 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHdrMod
     if let Some(eng) = get_engine() {
         eng.set_hdr_mode(mode.clamp(0, 2) as u8);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAv1Supported(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    supported: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_av1_supported(supported != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetCodecPref(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    pref: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_codec_pref(pref.clamp(0, 3) as u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendClipboardText(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    text: JString<'_>,
+) {
+    let s = jstr(&mut env, text);
+    if !s.is_empty()
+        && let Some(eng) = get_engine()
+    {
+        eng.send_clipboard_text(&s);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDownloadClipboardFile(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    session_token: jlong,
+    seq: jlong,
+    index: jint,
+    file_name: JString<'_>,
+    dest_path: JString<'_>,
+) {
+    let name = jstr(&mut env, file_name);
+    let dest = jstr(&mut env, dest_path);
+    if let Some(eng) = get_engine() {
+        eng.download_clipboard_file(
+            session_token.max(0) as u64,
+            seq.max(0) as u32,
+            index.max(0) as u32,
+            &name,
+            &dest,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePushFile(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    session_token: jlong,
+    file_name: JString<'_>,
+    src_path: JString<'_>,
+) {
+    let name = jstr(&mut env, file_name);
+    let src = jstr(&mut env, src_path);
+    if let Some(eng) = get_engine() {
+        eng.push_file(session_token.max(0) as u64, &name, &src);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDeviceMac(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    mac: JString<'_>,
+) -> jstring {
+    let id = jstr(&mut env, id_hex);
+    let raw_mac = jstr(&mut env, mac);
+    let json = match get_engine() {
+        Some(eng) => match eng.set_device_mac(&id, &raw_mac) {
+            Ok(norm) => serde_json::json!({ "ok": true, "mac": norm, "message": "" }).to_string(),
+            Err(err) => serde_json::json!({ "ok": false, "mac": "", "message": err }).to_string(),
+        },
+        None => serde_json::json!({ "ok": false, "mac": "", "message": "引擎尚未初始化" }).to_string(),
+    };
+    to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeWakeDevice(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    mac_override: JString<'_>,
+) -> jstring {
+    let id = jstr(&mut env, id_hex);
+    let mac = jstr(&mut env, mac_override);
+    let json = match get_engine() {
+        Some(eng) => match eng.wake_device(&id, &mac) {
+            Ok(msg) => serde_json::json!({ "ok": true, "message": msg }).to_string(),
+            Err(err) => serde_json::json!({ "ok": false, "message": err }).to_string(),
+        },
+        None => serde_json::json!({ "ok": false, "message": "引擎尚未初始化" }).to_string(),
+    };
+    to_jstring(&mut env, &json)
 }
 
 #[unsafe(no_mangle)]

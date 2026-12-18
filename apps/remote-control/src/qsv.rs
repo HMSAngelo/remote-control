@@ -928,6 +928,7 @@ impl QsvEncoder {
         let codec_id = match opts.codec {
             Codec::H264 => MFX_CODEC_AVC,
             Codec::Hevc => MFX_CODEC_HEVC,
+            Codec::Av1 => bail!("QSV AV1 uses Media Foundation encoder"),
         };
         unsafe {
             let init_session = |with_adapter_idx: bool| -> Result<MfxSession> {
@@ -1090,6 +1091,7 @@ impl QsvEncoder {
                     codec_profile: match opts.codec {
                         Codec::H264 => MFX_PROFILE_AVC_HIGH,
                         Codec::Hevc => MFX_PROFILE_HEVC_MAIN,
+                        Codec::Av1 => 0,
                     },
                     low_power: MFX_CODINGOPTION_ON,
                     target_usage,
@@ -1098,7 +1100,7 @@ impl QsvEncoder {
                     // Every I-frame an IDR: HEVC counts this differently from H.264.
                     idr_interval: match opts.codec {
                         Codec::Hevc => 1,
-                        Codec::H264 => 0,
+                        Codec::H264 | Codec::Av1 => 0,
                     },
                     num_ref_frame: 1,
                     frame_info: MfxFrameInfo {

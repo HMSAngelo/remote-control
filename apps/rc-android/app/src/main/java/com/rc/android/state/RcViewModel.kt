@@ -7,6 +7,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -31,9 +33,11 @@ import com.rc.android.model.AdaptiveBitrateMode
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
+import com.rc.android.model.CodecPref
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.ExtendedDisplayEdge
+import com.rc.android.model.FileTransferState
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
@@ -53,6 +57,7 @@ import com.rc.android.model.OwnRelay
 import com.rc.android.model.PasteFeedback
 import com.rc.android.model.PhoneDisplaySpec
 import com.rc.android.model.QualityPrefs
+import com.rc.android.model.RemoteClipFileItem
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
@@ -180,6 +185,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         initialized = true
         val savedShowStatsHud = loadShowStatsHud(appCtx)
         val savedScaleMode = loadScaleMode(appCtx)
+        val savedCodecPref = loadCodecPref(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         val customName = sp.getString("device_name", "").orEmpty()
@@ -189,13 +195,23 @@ class RcViewModel : ViewModel(), NativeCallback {
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         val touchpadRotation = TouchpadRotation.fromPref(sp.getString("touchpad_rotation", null))
         val naturalScroll = sp.getBoolean("natural_scroll", false)
+        val touchpadSensitivity = sp.getFloat("touchpad_sensitivity", 1.0f).coerceIn(0.5f, 2.0f)
+        val touchpadScrollSpeed = sp.getFloat("touchpad_scroll_speed", 1.0f).coerceIn(0.5f, 2.0f)
+        val lowLatencyAudio = sp.getBoolean("low_latency_audio", true)
+        val clipboardSyncEnabled = sp.getBoolean("clipboard_sync_enabled", false)
         val showScrollWheel = sp.getBoolean("show_scroll_wheel", true)
         val moonlightShortcuts = sp.getBoolean("moonlight_shortcuts", true)
         val winKeyRemap = WinKeyRemap.fromPref(sp.getString("win_key_remap", null))
         val extendedDisplayEdge = ExtendedDisplayEdge.fromPref(sp.getString("extended_display_edge", null))
+        audioPlayer.lowLatencyMode = lowLatencyAudio
+        val av1HwSupported = hasHardwareAv1Decoder()
         _ui.update {
             it.copy(
-                quality = QualityPrefs(scaleMode = savedScaleMode, showStatsHud = savedShowStatsHud),
+                quality = QualityPrefs(
+                    codecPref = savedCodecPref,
+                    scaleMode = savedScaleMode,
+                    showStatsHud = savedShowStatsHud,
+                ),
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
@@ -205,6 +221,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                 fullscreenOrientation = fullscreenOrientation,
                 touchpadRotation = touchpadRotation,
                 naturalScroll = naturalScroll,
+                touchpadSensitivity = touchpadSensitivity,
+                touchpadScrollSpeed = touchpadScrollSpeed,
+                lowLatencyAudio = lowLatencyAudio,
+                clipboardSyncEnabled = clipboardSyncEnabled,
                 showScrollWheel = showScrollWheel,
                 moonlightShortcuts = moonlightShortcuts,
                 winKeyRemap = winKeyRemap,
@@ -223,6 +243,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.update { it.copy(initError = err) }
                 return@execute
             }
+            RcNative.nativeSetAv1Supported(av1HwSupported)
+            RcNative.nativeSetCodecPref(savedCodecPref.wireValue)
             RcNative.nativeSetSelfForm(selfForm)
             val nativeRate = runCatching {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
@@ -571,6 +593,158 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(naturalScroll = enabled) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("natural_scroll", enabled)?.apply()
+    }
+
+    fun setTouchpadSensitivity(v: Float) {
+        val clamped = v.coerceIn(0.5f, 2.0f)
+        _ui.update { it.copy(touchpadSensitivity = clamped) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putFloat("touchpad_sensitivity", clamped)?.apply()
+    }
+
+    fun setTouchpadScrollSpeed(v: Float) {
+        val clamped = v.coerceIn(0.5f, 2.0f)
+        _ui.update { it.copy(touchpadScrollSpeed = clamped) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putFloat("touchpad_scroll_speed", clamped)?.apply()
+    }
+
+    fun setLowLatencyAudio(enabled: Boolean) {
+        audioPlayer.lowLatencyMode = enabled
+        _ui.update { it.copy(lowLatencyAudio = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("low_latency_audio", enabled)?.apply()
+    }
+
+    fun setClipboardSyncEnabled(enabled: Boolean) {
+        _ui.update { it.copy(clipboardSyncEnabled = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("clipboard_sync_enabled", enabled)?.apply()
+    }
+
+    @Volatile
+    private var lastRemoteClipboardText: String? = null
+
+    @Volatile
+    private var lastRemoteClipboardAtMs: Long = 0L
+
+    private val pendingDownloadStaging = java.util.concurrent.ConcurrentHashMap<String, java.io.File>()
+    private val pendingUploadStaging = java.util.concurrent.ConcurrentHashMap<String, java.io.File>()
+
+    fun syncLocalClipboardToHost(text: String, force: Boolean = false) {
+        val st = _ui.value
+        if (st.sessionPhase != SessionPhase.Connected) return
+        if (!force && !st.clipboardSyncEnabled) return
+        if (text.isEmpty()) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!force && text == lastRemoteClipboardText && now - lastRemoteClipboardAtMs < 2500L) {
+            return
+        }
+        val generation = sessionGen.get()
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == generation) {
+                RcNative.nativeSendClipboardText(text)
+            }
+        }
+    }
+
+    fun downloadClipboardFile(item: RemoteClipFileItem) {
+        if (item.dir) {
+            showToast(if (_ui.value.appLanguage == AppLanguage.En) "Folder download not supported yet" else "暂不支持直接下载文件夹，请先在电脑端压缩")
+            return
+        }
+        val ctx = appContext ?: return
+        val token = sessionGen.get()
+        if (_ui.value.sessionPhase != SessionPhase.Connected) return
+        val rawName = item.rel.substringAfterLast('/').substringAfterLast('\\').ifBlank { "file_${item.index}" }
+        val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val stageDir = java.io.File(ctx.cacheDir, "rc_dl_stage").apply { mkdirs() }
+        val stageFile = java.io.File(stageDir, "${System.nanoTime()}_$safeName")
+        val seq = _ui.value.remoteClipboardFilesSeq
+        if (pendingDownloadStaging.putIfAbsent(rawName, stageFile) != null) return
+        ioExecutor.execute {
+            if (sessionGen.get() == token) {
+                RcNative.nativeDownloadClipboardFile(token, seq, item.index, rawName, stageFile.absolutePath)
+            } else {
+                pendingDownloadStaging.remove(rawName, stageFile)
+            }
+        }
+    }
+
+    fun pushStagedFilesToHost(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val ctx = appContext ?: return
+        val token = sessionGen.get()
+        if (_ui.value.sessionPhase != SessionPhase.Connected) return
+        ioExecutor.execute {
+            val cr = ctx.contentResolver
+            val stageDir = java.io.File(ctx.cacheDir, "rc_up_stage").apply { mkdirs() }
+            for (uri in uris) {
+                if (sessionGen.get() != token) break
+                var displayName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "upload.bin"
+                runCatching {
+                    cr.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                c.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                            }
+                        }
+                    }
+                }
+                val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "upload.bin" }
+                val tmp = java.io.File(stageDir, "${System.nanoTime()}_$safeName")
+                val copied = runCatching {
+                    cr.openInputStream(uri)?.use { input ->
+                        java.io.FileOutputStream(tmp).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                total += n
+                                check(total <= (4L shl 30) && sessionGen.get() == token)
+                                output.write(buffer, 0, n)
+                            }
+                        }
+                    } != null
+                }.getOrDefault(false)
+                if (!copied || !tmp.isFile) {
+                    runCatching { tmp.delete() }
+                    mainHandler.post { showToast("无法读取文件：$safeName") }
+                    continue
+                }
+                if (sessionGen.get() != token || pendingUploadStaging.putIfAbsent(safeName, tmp) != null) {
+                    tmp.delete()
+                    continue
+                }
+                RcNative.nativePushFile(token, safeName, tmp.absolutePath)
+            }
+        }
+    }
+
+    fun setDeviceMac(deviceId: String, mac: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        ioExecutor.execute {
+            val raw = RcNative.nativeSetDeviceMac(deviceId, mac)
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val ok = obj?.optBoolean("ok", false) ?: false
+            val msg = obj?.optString("message").orEmpty()
+            mainHandler.post {
+                if (msg.isNotEmpty()) showToast(msg)
+                onDone(ok, msg)
+            }
+        }
+    }
+
+    fun wakeDevice(device: DeviceItem) {
+        ioExecutor.execute {
+            val raw = RcNative.nativeWakeDevice(device.id, device.wolMac)
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val msg = obj?.optString("message").orEmpty()
+            mainHandler.post {
+                if (msg.isNotEmpty()) showToast(msg)
+            }
+        }
     }
 
     fun setShowScrollWheel(enabled: Boolean) {
@@ -1138,8 +1312,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
             next.mbpsPreset != prev.mbpsPreset ||
-            next.yuv444 != prev.yuv444
+            next.yuv444 != prev.yuv444 ||
+            next.codecPref != prev.codecPref
         ) {
+            if (next.codecPref != prev.codecPref) {
+                appContext?.let { saveCodecPref(it, next.codecPref) }
+            }
             syncHostQuality()
         }
     }
@@ -1296,6 +1474,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         synchronized(hostQualityLock) {
             val st = _ui.value
             val q = st.quality
+            RcNative.nativeSetCodecPref(q.codecPref.wireValue)
             RcNative.nativeSetAdaptiveBitrate(q.adaptiveMode.wireValue)
             RcNative.nativeSetHdrMode(if (st.layer == AppLayer.Hub) HdrMode.Off.wireValue else q.hdrMode.wireValue)
             if (st.layer == AppLayer.Hub) {
@@ -1336,11 +1515,24 @@ class RcViewModel : ViewModel(), NativeCallback {
             .apply()
     }
 
+    private fun loadCodecPref(ctx: Context): CodecPref =
+        CodecPref.fromPref(
+            ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+                .getString("codec_pref", null),
+        )
+
+    private fun saveCodecPref(ctx: Context, pref: CodecPref) {
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("codec_pref", pref.prefValue)
+            .apply()
+    }
+
     private fun loadDeviceQualityPrefs(
         ctx: Context,
         deviceId: String,
         scaleMode: VideoScaleMode,
         showStatsHud: Boolean,
+        codecPref: CodecPref = loadCodecPref(ctx),
     ): QualityPrefs {
         val sp = ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
         val prefix = deviceQualityPrefix(deviceId)
@@ -1357,6 +1549,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80, 120, 150)) rawMbps else 0,
             adaptiveMode = rawAdaptive,
             hdrMode = rawHdr,
+            codecPref = codecPref,
             yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
             scaleMode = scaleMode,
@@ -1593,6 +1786,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     hasSelfHostedRelay = o.optBoolean("has_self_hosted_relay", false),
                     ask = o.optString("ask", "none"),
                     error = o.optString("error"),
+                    wolMac = o.optString("wol_mac", ""),
                 ),
             )
         }
@@ -1896,6 +2090,114 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (message.isNotEmpty()) {
             mainHandler.post { showToast(message) }
         }
+    }
+
+    override fun onClipboardText(sessionToken: Long, text: String) {
+        if (sessionGen.get() != sessionToken || text.isEmpty()) return
+        lastRemoteClipboardText = text
+        lastRemoteClipboardAtMs = android.os.SystemClock.uptimeMillis()
+        val ctx = appContext ?: return
+        if (!_ui.value.clipboardSyncEnabled) return
+        mainHandler.post {
+            if (sessionGen.get() != sessionToken || !_ui.value.clipboardSyncEnabled) return@post
+            runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("RemoteControl", text))
+            }
+        }
+    }
+
+    override fun onClipboardFiles(sessionToken: Long, filesJson: String) {
+        if (sessionGen.get() != sessionToken) return
+        val obj = runCatching { JSONObject(filesJson) }.getOrNull() ?: return
+        val seq = obj.optLong("seq", 0L)
+        val arr = obj.optJSONArray("files") ?: return
+        val list = ArrayList<RemoteClipFileItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: continue
+            list.add(
+                RemoteClipFileItem(
+                    index = f.optInt("index", i),
+                    rel = f.optString("rel"),
+                    dir = f.optBoolean("dir", false),
+                    size = f.optLong("size", 0L),
+                ),
+            )
+        }
+        _ui.update { st ->
+            if (sessionGen.get() != sessionToken) st
+            else st.copy(remoteClipboardFilesSeq = seq, remoteClipboardFiles = list)
+        }
+    }
+
+    override fun onFileTransferState(sessionToken: Long, transferJson: String) {
+        val obj = runCatching { JSONObject(transferJson) }.getOrNull() ?: return
+        if (sessionGen.get() != sessionToken) return
+        val dir = obj.optString("direction")
+        val status = obj.optString("status")
+        val name = obj.optString("name")
+        val doneBytes = obj.optLong("doneBytes", 0L)
+        val totalBytes = obj.optLong("totalBytes", 0L)
+        val detail = obj.optString("detail")
+        val stateObj = FileTransferState(dir, status, name, doneBytes, totalBytes, detail)
+        _ui.update { st ->
+            if (sessionGen.get() != sessionToken) st
+            else st.copy(activeFileTransfer = stateObj)
+        }
+        if (dir == "download" && status == "done") {
+            val staged = pendingDownloadStaging.remove(name)
+            val ctx = appContext
+            if (staged != null && staged.isFile && ctx != null) {
+                ioExecutor.execute {
+                    val saved = saveStageToDownloads(ctx, staged, name)
+                    runCatching { staged.delete() }
+                    mainHandler.post {
+                        showToast(if (saved) "已保存到 Download/RemoteControl/$name" else "保存文件失败：$name")
+                    }
+                }
+            }
+        } else if (dir == "download" && status == "error") {
+            pendingDownloadStaging.remove(name)?.let { runCatching { it.delete() } }
+            mainHandler.post { showToast("下载失败：$name $detail".trim()) }
+        } else if (dir == "upload" && status == "done") {
+            pendingUploadStaging.remove(name)?.let { runCatching { it.delete() } }
+            mainHandler.post { showToast("已发送到电脑 Download/RemoteControl/$name") }
+        } else if (dir == "upload" && status == "error") {
+            pendingUploadStaging.remove(name)?.let { runCatching { it.delete() } }
+            mainHandler.post { showToast("上传失败：$name $detail".trim()) }
+        }
+    }
+
+    private fun saveStageToDownloads(ctx: Context, stage: java.io.File, fileName: String): Boolean {
+        return runCatching {
+            val cr = ctx.contentResolver
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_DOWNLOADS}/RemoteControl")
+                    put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                try {
+                    cr.openOutputStream(uri)?.use { out ->
+                        stage.inputStream().use { inp -> inp.copyTo(out) }
+                    } ?: return false
+                    values.clear()
+                    values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                    cr.update(uri, values, null, null)
+                    true
+                } catch (e: Throwable) {
+                    runCatching { cr.delete(uri, null, null) }
+                    false
+                }
+            } else {
+                val dir = java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "RemoteControl")
+                dir.mkdirs()
+                stage.copyTo(java.io.File(dir, fileName), overwrite = true)
+                true
+            }
+        }.getOrDefault(false)
     }
 
     override fun onCursorShape(
@@ -2224,6 +2526,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         audioExecutor.shutdown()
         sessionCtrlExecutor.shutdown()
         imageExecutor.shutdown()
+    }
+
+    private fun hasHardwareAv1Decoder(): Boolean {
+        return runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            list.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AV1, ignoreCase = true) } &&
+                    run {
+                        val n = info.name.lowercase()
+                        val isSw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            info.isSoftwareOnly
+                        } else {
+                            false
+                        }
+                        !isSw && !n.startsWith("c2.android.") && !n.startsWith("omx.google.")
+                    }
+            }
+        }.getOrDefault(false)
     }
 
     private fun buildDeviceName(): String {

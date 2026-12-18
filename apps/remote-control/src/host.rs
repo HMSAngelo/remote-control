@@ -909,6 +909,11 @@ async fn stream(
     #[cfg(not(windows))]
     let gamepad_host: Option<Arc<()>> = None;
     let gamepad_dgram_supported = cfg!(windows) && gamepad_host.is_some();
+    #[cfg(windows)]
+    let host_wol_mac = crate::wol::local_primary_mac().and_then(|s| crate::wol::parse_mac(&s).ok());
+    #[cfg(not(windows))]
+    let host_wol_mac: Option<[u8; 6]> = None;
+    let file_push_supported = cfg!(windows) && shared_services && !read_only;
     let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Msg)>();
     let _ = send.set_priority(100);
     {
@@ -930,6 +935,9 @@ async fn stream(
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
                     streaming.gamepad_dgram_supported = gamepad_dgram_supported;
                     streaming.stream_ext_supported = true;
+                    streaming.file_push_supported = file_push_supported;
+                    streaming.codec_pref_supported = true;
+                    streaming.host_wol_mac = host_wol_mac;
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -2157,6 +2165,14 @@ async fn control_loop(
                     streaming_hdr: sh.streaming_hdr.load(Ordering::Acquire),
                 });
             }
+            Msg::SetCodecPref { pref, can_av1 } => {
+                let prev_pref = sh.codec_pref.swap(pref, Ordering::AcqRel);
+                let prev_av1 = sh.viewer_av1.swap(can_av1, Ordering::AcqRel);
+                if prev_pref != pref || prev_av1 != can_av1 {
+                    log!("viewer codec preference: pref={pref}, can_av1={can_av1}");
+                    sh.quality_changed.store(true, Ordering::Release);
+                }
+            }
             Msg::SelectMonitor { index } => {
                 let _ = inj_tx.send(InjectCmd::CancelTouch);
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
@@ -2303,7 +2319,7 @@ mod tests {
             saved_spec: VdisplaySpec { width: 2560, ..Default::default() },
             ..Default::default()
         };
-        for (mode, expected) in [(0, None), (1, Some(hello.auto_spec)), (2, Some(hello.saved_spec)), (3, None)] {
+        for (mode, expected) in [(0, None), (1, Some(hello.auto_spec)), (2, Some(hello.saved_spec)), (3, None), (crate::privacy::PRIVACY_FOLLOW_ONLY, None)] {
             hello.auto_mode = mode;
             hello.auto_privacy = false;
             assert_eq!(headless_target(&hello, None), expected.map(|s| (DisplayKind::Auto, s)));

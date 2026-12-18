@@ -283,6 +283,7 @@ fn probe_444(gpu: &Gpu) {
         let profiles: &[(&str, u32)] = match c {
             Codec::H264 => &[("High", eAVEncH264VProfile_High.0 as u32), ("High 4:4:4", eAVEncH264VProfile_444.0 as u32)],
             Codec::Hevc => &[("Main", eAVEncH265VProfile_Main_420_8.0 as u32), ("Main 4:4:4", eAVEncH265VProfile_Main_444_8.0 as u32)],
+            Codec::Av1 => &[("Main", 0)],
         };
         for (pn, profile) in profiles {
             let r: Result<Vec<String>> = (|| unsafe {

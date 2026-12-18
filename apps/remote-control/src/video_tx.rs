@@ -1018,6 +1018,7 @@ mod tests {
         let header = crate::proto::FrameHeader {
             key: true,
             hevc: true,
+            av1: false,
             yuv444: false,
             hdr: false,
             width: 1920,

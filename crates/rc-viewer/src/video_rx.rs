@@ -240,7 +240,7 @@ mod tests {
         let mut acks = Vec::new();
         let mut delivered = Vec::new();
         for frame in [10, 12, 11] {
-            let header = FrameHeader { key: frame == 10, hevc: false, yuv444: false, hdr: false, width: 640, height: 480, host_us: frame };
+            let header = FrameHeader { key: frame == 10, hevc: false, av1: false, yuv444: false, hdr: false, width: 640, height: 480, host_us: frame };
             let body = [frame as u8; 12];
             let shards = encoder.encode_frame_parts(frame, &header.to_bytes(), &body, wire::SHARD_HDR + 12, 50, 1);
             // Recover one missing data shard with parity; frame 12 must ACK before 11 arrives.

@@ -143,6 +143,7 @@ data class DeviceItem(
     val hasSelfHostedRelay: Boolean = false,
     val ask: String = "none", // "none", "in", "out"
     val error: String,
+    val wolMac: String = "",
 ) {
     val isOnline: Boolean get() = status == "online"
     val pathLabel: String
@@ -322,6 +323,24 @@ enum class AdaptiveBitrateMode(val wireValue: Int, val prefValue: String) {
     }
 }
 
+/** Video codec preference. */
+enum class CodecPref(val wireValue: Int, val prefValue: String) {
+    Auto(0, "auto"),
+    Av1(1, "av1"),
+    Hevc(2, "hevc"),
+    H264(3, "h264"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): CodecPref = when (raw) {
+            "av1" -> Av1
+            "hevc" -> Hevc
+            "h264" -> H264
+            else -> Auto
+        }
+    }
+}
+
 /** 10-bit HDR10 streaming preference. */
 enum class HdrMode(val wireValue: Int, val prefValue: String) {
     Auto(1, "auto"),
@@ -347,8 +366,10 @@ data class QualityPrefs(
     val mbpsPreset: Int = 0,
     /** 智能码率模式：均衡 / 稳定 / 画质 / 关闭(固定) */
     val adaptiveMode: AdaptiveBitrateMode = AdaptiveBitrateMode.Balanced,
-    /** HDR 10-bit 串流模式：自动 / 开启 / 关闭 */
+    /** 10-bit HDR10 串流模式：自动 / 开启 / 关闭 */
     val hdrMode: HdrMode = HdrMode.Auto,
+    /** 编码器偏好：自动 / AV1 / HEVC / H.264 */
+    val codecPref: CodecPref = CodecPref.Auto,
     /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
     val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
@@ -499,6 +520,22 @@ sealed interface NetworkCheckPhase {
 /** One self-hosted relay; `primary` marks the one set as 首选. */
 data class OwnRelay(val url: String, val host: String, val primary: Boolean)
 
+data class RemoteClipFileItem(
+    val index: Int,
+    val rel: String,
+    val dir: Boolean,
+    val size: Long,
+)
+
+data class FileTransferState(
+    val direction: String, // "upload" | "download"
+    val status: String,    // "progress" | "done" | "error"
+    val name: String,
+    val doneBytes: Long,
+    val totalBytes: Long,
+    val detail: String,
+)
+
 data class RcUiState(
     val layer: AppLayer = AppLayer.Devices,
     val localDeviceId: String = "",
@@ -548,9 +585,16 @@ data class RcUiState(
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val touchpadRotation: TouchpadRotation = TouchpadRotation.Auto,
     val naturalScroll: Boolean = false,
+    val touchpadSensitivity: Float = 1.0f,
+    val touchpadScrollSpeed: Float = 1.0f,
     val showScrollWheel: Boolean = true,
     val moonlightShortcuts: Boolean = true,
     val winKeyRemap: WinKeyRemap = WinKeyRemap.Default,
+    val lowLatencyAudio: Boolean = true,
+    val clipboardSyncEnabled: Boolean = false,
+    val remoteClipboardFilesSeq: Long = 0L,
+    val remoteClipboardFiles: List<RemoteClipFileItem> = emptyList(),
+    val activeFileTransfer: FileTransferState? = null,
     val hostHdrAvailable: Boolean = false,
     val streamingHdr: Boolean = false,
     val extendedDisplayEdge: ExtendedDisplayEdge = ExtendedDisplayEdge.Right,
@@ -610,9 +654,16 @@ data class RcUiState(
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
         hostMac = false,
-        // Keep user's global preferences (touchMode, fullscreenOrientation, scaleMode, showStatsHud),
+        // Keep user's global preferences (touchMode, fullscreenOrientation, scaleMode, showStatsHud, codecPref),
         // while clearing per-host quality overrides until the next device connects.
-        quality = QualityPrefs(scaleMode = quality.scaleMode, showStatsHud = quality.showStatsHud),
+        quality = QualityPrefs(
+            codecPref = quality.codecPref,
+            scaleMode = quality.scaleMode,
+            showStatsHud = quality.showStatsHud,
+        ),
+        remoteClipboardFilesSeq = 0L,
+        remoteClipboardFiles = emptyList(),
+        activeFileTransfer = null,
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,

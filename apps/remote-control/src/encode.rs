@@ -279,7 +279,7 @@ impl Encoder {
         opts: EncOptions,
         extra: &[(&'static str, GUID, u64)],
     ) -> Result<Encoder> {
-        if extra.is_empty() && !opts.yuv444 && !opts.hdr && crate::qsv::is_available(luid) {
+        if extra.is_empty() && !opts.yuv444 && !opts.hdr && opts.codec != Codec::Av1 && crate::qsv::is_available(luid) {
             match crate::qsv::QsvEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
                 Ok(qsv) => {
                     let name = qsv.name.clone();
@@ -374,14 +374,26 @@ impl Encoder {
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             let yuv444 = opts.yuv444 && opts.codec == Codec::Hevc;
-            let hdr = opts.hdr && opts.codec == Codec::Hevc && !yuv444;
-            let profile = match opts.codec {
-                Codec::H264 => eAVEncH264VProfile_High.0 as u32,
-                Codec::Hevc if yuv444 => eAVEncH265VProfile_Main_444_8.0 as u32,
-                Codec::Hevc if hdr => eAVEncH265VProfile_Main_420_10.0 as u32,
-                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-            };
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            let hdr = opts.hdr && matches!(opts.codec, Codec::Hevc | Codec::Av1) && !yuv444;
+            match opts.codec {
+                Codec::H264 => {
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+                }
+                Codec::Hevc => {
+                    let profile = if yuv444 {
+                        eAVEncH265VProfile_Main_444_8.0 as u32
+                    } else if hdr {
+                        eAVEncH265VProfile_Main_420_10.0 as u32
+                    } else {
+                        eAVEncH265VProfile_Main_420_8.0 as u32
+                    };
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+                }
+                Codec::Av1 => {
+                    // AV1 Main profile (0) covers both 8-bit and 10-bit 4:2:0; some vendor MFTs omit MPEG2_PROFILE.
+                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, 0);
+                }
+            }
             if hdr {
                 let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32);
                 let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
@@ -418,7 +430,7 @@ impl Encoder {
 
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let seq_header = sequence_header(&mft);
+            let seq_header = if opts.codec == Codec::Av1 { Vec::new() } else { sequence_header(&mft) };
             let ev = CreateEventW(None, false, false, PCWSTR::null()).context("CreateEventW")?;
             let event_slot = Arc::new(EventSlot { ev: EventHandle(ev), result: Mutex::new(None) });
             let event_cb: IMFAsyncCallback = EventCallback { slot: event_slot.clone() }.into();
@@ -784,7 +796,7 @@ impl MfEncoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     let t = self.mft.GetOutputAvailableType(0, 0)?;
                     self.mft.SetOutputType(0, &t, 0)?;
-                    self.seq_header = sequence_header(&self.mft);
+                    self.seq_header = if self.format == Codec::Av1 { Vec::new() } else { sequence_header(&self.mft) };
                     return Ok(());
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
@@ -799,17 +811,23 @@ impl MfEncoder {
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
             let mut data = mf::bytes_from_sample(&sample)?;
-            // CBR encoders may pad frames with trailing zero bytes or filler data
-            // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
-            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - trailing_zeros);
-            let filler = mf::strip_filler_nalus(&mut data, self.format);
-            let padding = trailing_zeros + filler;
-            if key && !self.seq_header.is_empty() && !mf::has_stream_header(&data, self.format) {
-                let mut v = self.seq_header.clone();
-                v.append(&mut data);
-                data = v;
-            }
+            let padding = if self.format == Codec::Av1 {
+                // AV1 uses OBU framing (not Annex B): never trim trailing zero bytes
+                // or prepend Annex-B parameter sets.
+                0
+            } else {
+                // CBR encoders may pad frames with trailing zero bytes or filler data
+                // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
+                let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+                data.truncate(data.len() - trailing_zeros);
+                let filler = mf::strip_filler_nalus(&mut data, self.format);
+                if key && !self.seq_header.is_empty() && !mf::has_stream_header(&data, self.format) {
+                    let mut v = self.seq_header.clone();
+                    v.append(&mut data);
+                    data = v;
+                }
+                trailing_zeros + filler
+            };
             self.ready.push_back(Encoded { data, key, qp, padding });
             Ok(())
         }

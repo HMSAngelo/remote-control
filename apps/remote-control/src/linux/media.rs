@@ -104,7 +104,7 @@ impl Video {
             let host_us = started.elapsed().as_micros() as u32;
             let header = FrameHeader {
                 width: format.width as u16, height: format.height as u16,
-                hevc: false, yuv444: false, hdr: false, key: packet.key, host_us,
+                hevc: false, av1: false, yuv444: false, hdr: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
             self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);

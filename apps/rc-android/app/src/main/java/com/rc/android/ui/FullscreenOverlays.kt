@@ -306,6 +306,7 @@ internal fun StatsHudBadge(
     val codecShort = remember(streamMeta.encoder, hdrActive) {
         val low = streamMeta.encoder.lowercase()
         val base = when {
+            "av1" in low || "av01" in low -> "AV1"
             "4:4:4" in low || "444" in low -> "HEVC 4:4:4"
             "hevc" in low || "265" in low -> "HEVC"
             "264" in low -> "H.264"

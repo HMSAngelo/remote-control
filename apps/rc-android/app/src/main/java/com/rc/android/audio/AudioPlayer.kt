@@ -13,10 +13,14 @@ import android.util.Log
  * [stopAndRelease] is invoked from UI/lifecycle threads.
  */
 class AudioPlayer {
+    @Volatile
+    var lowLatencyMode: Boolean = true
+
     private val lock = Any()
     private var track: AudioTrack? = null
     private var currentSampleRate: Int = 0
     private var currentChannels: Int = 0
+    private var currentLowLatency: Boolean = true
     /** Frames written into [track]; wraps like its playback head. */
     private var framesWritten: Int = 0
     /** Dropping packets until the queue is down to [LOW_QUEUED_MS]; how many so far. */
@@ -41,10 +45,12 @@ class AudioPlayer {
                 // LOW_QUEUED_MS: cut only to the limit, the queue stays on it and every burst drops again.
                 val head = activeTrack.playbackHeadPosition
                 if (head != 0) {
+                    val maxQueuedMs = if (currentLowLatency) LOW_LATENCY_MAX_QUEUED_MS else MAX_QUEUED_MS
+                    val lowQueuedMs = if (currentLowLatency) LOW_LATENCY_QUEUED_MS else LOW_QUEUED_MS
                     val queuedMs = (framesWritten - head) / (sampleRate / 1000)
-                    if (queuedMs > MAX_QUEUED_MS) draining = true
+                    if (queuedMs > maxQueuedMs) draining = true
                     if (draining) {
-                        if (queuedMs > LOW_QUEUED_MS) {
+                        if (queuedMs > lowQueuedMs) {
                             dropped++
                             return
                         }
@@ -83,11 +89,13 @@ class AudioPlayer {
     }
 
     private fun ensureTrackLocked(sampleRate: Int, channels: Int, packetBytes: Int): AudioTrack? {
+        val wantLowLatency = lowLatencyMode
         val existing = track
         if (existing != null &&
             existing.state == AudioTrack.STATE_INITIALIZED &&
             currentSampleRate == sampleRate &&
-            currentChannels == channels
+            currentChannels == channels &&
+            currentLowLatency == wantLowLatency
         ) {
             return existing
         }
@@ -105,16 +113,25 @@ class AudioPlayer {
             channelMask,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        val fallbackBuf = (sampleRate / 10) * frameBytes
+        val fallbackBuf = if (wantLowLatency) {
+            (sampleRate / 22) * frameBytes
+        } else {
+            (sampleRate / 10) * frameBytes
+        }
         val baseMin = if (minBuf > 0) minBuf else fallbackBuf
         val cappedPacket = packetBytes.coerceAtMost(fallbackBuf)
-        // At least 100 ms: the native worker queues up to 80 ms plus one packet,
-        // and a non-blocking write into a smaller buffer drops the tail (a click).
-        val rawBuf = maxOf(baseMin * 2, fallbackBuf, cappedPacket * 4, frameBytes * 4)
+        val rawBuf = if (wantLowLatency) {
+            maxOf(baseMin, fallbackBuf, cappedPacket * 2, frameBytes * 4)
+        } else {
+            // At least 100 ms: the native worker queues up to 80 ms plus one packet,
+            // and a non-blocking write into a smaller buffer drops the tail (a click).
+            maxOf(baseMin * 2, fallbackBuf, cappedPacket * 4, frameBytes * 4)
+        }
         val bufferSize = ((rawBuf + frameBytes - 1) / frameBytes) * frameBytes
 
-        val built = buildTrack(sampleRate, channelMask, bufferSize, lowLatency = true)
-            ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false)
+        val built = buildTrack(sampleRate, channelMask, bufferSize, lowLatency = wantLowLatency, gameUsage = wantLowLatency)
+            ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false, gameUsage = wantLowLatency)
+            ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false, gameUsage = false)
             ?: return null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -138,6 +155,7 @@ class AudioPlayer {
         dropped = 0
         currentSampleRate = sampleRate
         currentChannels = channels
+        currentLowLatency = wantLowLatency
         return built
     }
 
@@ -146,11 +164,12 @@ class AudioPlayer {
         channelMask: Int,
         bufferSize: Int,
         lowLatency: Boolean,
+        gameUsage: Boolean,
     ): AudioTrack? {
         return try {
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .setUsage(if (gameUsage) AudioAttributes.USAGE_GAME else AudioAttributes.USAGE_MEDIA)
+                .setContentType(if (gameUsage) AudioAttributes.CONTENT_TYPE_SONIFICATION else AudioAttributes.CONTENT_TYPE_MOVIE)
                 .build()
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -206,5 +225,7 @@ class AudioPlayer {
         private const val TAG = "AudioPlayer"
         private const val MAX_QUEUED_MS = 100
         private const val LOW_QUEUED_MS = 60
+        private const val LOW_LATENCY_MAX_QUEUED_MS = 55
+        private const val LOW_LATENCY_QUEUED_MS = 20
     }
 }

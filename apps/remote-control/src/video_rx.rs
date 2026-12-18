@@ -180,6 +180,7 @@ mod tests {
             header: FrameHeader {
                 key,
                 hevc: false,
+                av1: false,
                 yuv444: false,
                 hdr: false,
                 width: 1920,

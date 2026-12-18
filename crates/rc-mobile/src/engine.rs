@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -327,6 +327,123 @@ struct DeviceItemJson {
     has_self_hosted_relay: bool,
     ask: String,
     error: String,
+    wol_mac: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileTransferJson<'a> {
+    direction: &'a str,
+    status: &'a str,
+    name: &'a str,
+    done_bytes: u64,
+    total_bytes: u64,
+    detail: &'a str,
+}
+
+/// Parses a MAC address (`AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, or `AABBCCDDEEFF`).
+pub fn parse_wol_mac(raw: &str) -> Result<[u8; 6]> {
+    let trimmed = raw.trim();
+    let hex_only: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.' | ' '))
+        .collect();
+    if hex_only.len() != 12 || !hex_only.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("MAC 格式无效，请输入如 AA:BB:CC:DD:EE:FF"));
+    }
+    let mut mac = [0u8; 6];
+    for (i, slot) in mac.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16)
+            .map_err(|_| anyhow!("MAC 格式无效，请输入如 AA:BB:CC:DD:EE:FF"))?;
+    }
+    if mac == [0u8; 6] || mac == [0xffu8; 6] {
+        return Err(anyhow!("MAC 地址不能为全 0 或全 FF"));
+    }
+    Ok(mac)
+}
+
+/// Formats 6 MAC octets as canonical uppercase `AA:BB:CC:DD:EE:FF`.
+pub fn format_wol_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Builds the standard 102-byte Wake-on-LAN Magic Packet (`6 x 0xFF` + `16 x MAC`).
+pub fn build_wol_magic_packet(mac: [u8; 6]) -> [u8; 102] {
+    let mut pkt = [0u8; 102];
+    pkt[..6].fill(0xFF);
+    for chunk in pkt[6..].chunks_exact_mut(6) {
+        chunk.copy_from_slice(&mac);
+    }
+    pkt
+}
+
+/// Wrapper callback intercepting `on_host_wol_mac` so `Store::wol_mac` persists automatically
+/// when a session connects to a v1.9+ host.
+struct EngineSessionCallback {
+    inner: Arc<Inner>,
+    target: EndpointId,
+    upstream: Arc<dyn Callback>,
+}
+
+impl Callback for EngineSessionCallback {
+    fn on_devices_updated(&self, j: &str) { self.upstream.on_devices_updated(j); }
+    fn on_session_state(&self, t: u64, s: &str, m: &str) { self.upstream.on_session_state(t, s, m); }
+    fn on_stream_info(&self, t: u64, w: i32, h: i32, e: &str, fps: i32, kbps: i32) {
+        self.upstream.on_stream_info(t, w, h, e, fps, kbps);
+    }
+    fn on_monitors(&self, t: u64, j: &str, cur: i32) { self.upstream.on_monitors(t, j, cur); }
+    fn on_windows(&self, t: u64, j: &str) { self.upstream.on_windows(t, j); }
+    fn on_app_icon(&self, t: u64, k: &str, png: &[u8]) { self.upstream.on_app_icon(t, k, png); }
+    fn on_window_thumb(&self, t: u64, hwnd: u64, png: &[u8]) { self.upstream.on_window_thumb(t, hwnd, png); }
+    fn on_stats(&self, t: u64, fps: i32, kbps: i32, rtt: i32, pk: &str) { self.upstream.on_stats(t, fps, kbps, rtt, pk); }
+    fn on_hint(&self, t: u64, code: i32, msg: &str) { self.upstream.on_hint(t, code, msg); }
+    fn on_notice(&self, t: u64, msg: &str) { self.upstream.on_notice(t, msg); }
+    fn on_cursor_shape(&self, t: u64, id: i32, w: i32, h: i32, dw: i32, dh: i32, hx: i32, hy: i32, rgba: &[u8]) {
+        self.upstream.on_cursor_shape(t, id, w, h, dw, dh, hx, hy, rgba);
+    }
+    fn on_cursor_use(&self, t: u64, id: i32) { self.upstream.on_cursor_use(t, id); }
+    fn on_cursor_hidden(&self, t: u64) { self.upstream.on_cursor_hidden(t); }
+    fn on_cursor_meta(&self, t: u64, kind: i32) { self.upstream.on_cursor_meta(t, kind); }
+    fn on_cursor_pos(&self, t: u64, v: bool, x: i32, y: i32) { self.upstream.on_cursor_pos(t, v, x, y); }
+    fn on_relative_mouse(&self, t: u64, a: bool) { self.upstream.on_relative_mouse(t, a); }
+    fn on_touch_capability(&self, t: u64, s: bool) { self.upstream.on_touch_capability(t, s); }
+    fn on_host_mac(&self, t: u64, mac: bool) { self.upstream.on_host_mac(t, mac); }
+    fn on_vdriver_status(&self, t: u64, st: i32, err: &str) { self.upstream.on_vdriver_status(t, st, err); }
+    fn on_vdisplay_error(&self, t: u64, msg: &str) { self.upstream.on_vdisplay_error(t, msg); }
+    fn on_vdisplay_pref(&self, t: u64, json: &str) { self.upstream.on_vdisplay_pref(t, json); }
+    fn on_audio_state(&self, t: u64, json: &str) { self.upstream.on_audio_state(t, json); }
+    fn on_audio_pcm(&self, t: u64, sr: i32, ch: i32, pcm: &[u8]) { self.upstream.on_audio_pcm(t, sr, ch, pcm); }
+    fn on_route_changed(&self, t: u64, ro: bool) { self.upstream.on_route_changed(t, ro); }
+    fn on_privacy_screen_state(&self, t: u64, on: bool, e: &str, al: bool) { self.upstream.on_privacy_screen_state(t, on, e, al); }
+    fn on_gamepad_rumble(&self, t: u64, sl: i32, lm: i32, sm: i32) { self.upstream.on_gamepad_rumble(t, sl, lm, sm); }
+    fn on_gamepad_driver_status(&self, t: u64, st: i32, e: &str) { self.upstream.on_gamepad_driver_status(t, st, e); }
+    fn on_clipboard(&self, t: u64, format: u8, data: &[u8]) { self.upstream.on_clipboard(t, format, data); }
+    fn on_clipboard_files(&self, t: u64, seq: u32, files_json: &str) {
+        self.upstream.on_clipboard_files(t, seq, files_json);
+    }
+    fn on_file_transfer(&self, t: u64, transfer_json: &str) {
+        self.upstream.on_file_transfer(t, transfer_json);
+    }
+    fn on_host_wol_mac(&self, t: u64, mac: &str) {
+        if let Ok(parsed) = parse_wol_mac(mac) {
+            let norm = format_wol_mac(parsed);
+            let changed = self.inner.store.lock().unwrap().set_device_mac(&self.target, Some(norm.clone()));
+            if changed {
+                emit_devices(&self.inner);
+            }
+            self.upstream.on_host_wol_mac(t, &norm);
+        }
+    }
+    fn on_video_frame(&self, t: u64, codec: i32, key: bool, w: i32, h: i32, host_us: i64, data: &[u8]) {
+        self.upstream.on_video_frame(t, codec, key, w, h, host_us, data);
+    }
+    fn on_video_frame_hdr(&self, t: u64, codec: i32, key: bool, hdr: bool, w: i32, h: i32, host_us: i64, data: &[u8]) {
+        self.upstream.on_video_frame_hdr(t, codec, key, hdr, w, h, host_us, data);
+    }
+    fn on_hdr_state(&self, t: u64, hh: bool, sh: bool) { self.upstream.on_hdr_state(t, hh, sh); }
 }
 
 #[derive(Serialize)]
@@ -507,6 +624,8 @@ struct Inner {
     bg_tx: watch::Sender<bool>,
     background_gen: AtomicU64,
     guests_wake: Arc<Notify>,
+    av1_supported: AtomicBool,
+    codec_pref: AtomicU8,
 }
 
 impl Inner {
@@ -682,6 +801,8 @@ impl Engine {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            av1_supported: AtomicBool::new(false),
+            codec_pref: AtomicU8::new(rc_proto::proto::CODEC_PREF_AUTO),
         });
 
         spawn_endpoint_loops(&rt, inner.clone(), ep);
@@ -1428,6 +1549,11 @@ impl Engine {
                 rc_relay::tls::learn_all(relays);
             }),
         };
+        let sess_cb: Arc<dyn Callback> = Arc::new(EngineSessionCallback {
+            inner: self.inner.clone(),
+            target,
+            upstream: self.inner.cb.clone(),
+        });
         let sess = ActiveSession::start(
             self.inner.secret.clone(),
             target,
@@ -1441,7 +1567,7 @@ impl Engine {
             vdisplay,
             audio,
             net,
-            self.inner.cb.clone(),
+            sess_cb,
             watch_windows,
             session_token,
             generation,
@@ -1450,6 +1576,10 @@ impl Engine {
             ready_rx,
         );
         {
+            let av1_ok = self.inner.av1_supported.load(Ordering::Acquire);
+            let pref = self.inner.codec_pref.load(Ordering::Acquire);
+            sess.set_av1_supported(av1_ok);
+            sess.set_codec_pref(pref);
             let mut slot = self.inner.session.lock().unwrap();
             if self.inner.session_gen.load(Ordering::SeqCst) != generation {
                 sess.close();
@@ -1866,6 +1996,20 @@ impl Engine {
         }
     }
 
+    pub fn set_av1_supported(&self, supported: bool) {
+        self.inner.av1_supported.store(supported, Ordering::Release);
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.set_av1_supported(supported);
+        }
+    }
+
+    pub fn set_codec_pref(&self, pref: u8) {
+        self.inner.codec_pref.store(pref, Ordering::Release);
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.set_codec_pref(pref);
+        }
+    }
+
     pub fn send_mouse_move(&self, x: u16, y: u16) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseMove { x, y });
@@ -2042,6 +2186,151 @@ impl Engine {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_clipboard(format, data);
         }
+    }
+
+    pub fn send_clipboard_text(&self, text: &str) {
+        self.send_clipboard(rc_viewer::clipboard::FORMAT_TEXT, text.as_bytes().to_vec());
+    }
+
+    /// Downloads one file `index` from host clipboard list `seq` directly into `dest_path`.
+    pub fn download_clipboard_file(&self, session_token: u64, seq: u32, index: u32, file_name: &str, dest_path: &str) {
+        let conn = {
+            let guard = self.inner.session.lock().unwrap();
+            let Some(s) = guard.as_ref().filter(|s| s.token == session_token) else {
+                return;
+            };
+            s.connection()
+        };
+        let Some(conn) = conn else { return };
+        let cb = self.inner.cb.clone();
+        let name = file_name.to_string();
+        let dest = PathBuf::from(dest_path);
+        let dest_str = dest_path.to_string();
+        self.rt.spawn(async move {
+            let emit = |status: &str, done_bytes: u64, total_bytes: u64, detail: &str| {
+                if let Ok(json) = serde_json::to_string(&FileTransferJson {
+                    direction: "download",
+                    status,
+                    name: &name,
+                    done_bytes,
+                    total_bytes,
+                    detail,
+                }) {
+                    cb.on_file_transfer(session_token, &json);
+                }
+            };
+            match rc_viewer::clipboard::download_file(conn, seq, index, &dest, |done, total| {
+                emit("progress", done, total, "");
+            })
+            .await
+            {
+                Ok(total) => emit("done", total, total, &dest_str),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dest);
+                    emit("error", 0, 0, &format!("{e:#}"));
+                }
+            }
+        });
+    }
+
+    /// Uploads a local staged file (`src_path`) directly to the connected PC's `Downloads\RemoteControl\`.
+    pub fn push_file(&self, session_token: u64, file_name: &str, src_path: &str) {
+        let conn = {
+            let guard = self.inner.session.lock().unwrap();
+            let Some(s) = guard.as_ref().filter(|s| s.token == session_token) else {
+                return;
+            };
+            s.connection()
+        };
+        let Some(conn) = conn else { return };
+        let cb = self.inner.cb.clone();
+        let name = file_name.to_string();
+        let src = PathBuf::from(src_path);
+        self.rt.spawn(async move {
+            let emit = |status: &str, done_bytes: u64, total_bytes: u64, detail: &str| {
+                if let Ok(json) = serde_json::to_string(&FileTransferJson {
+                    direction: "upload",
+                    status,
+                    name: &name,
+                    done_bytes,
+                    total_bytes,
+                    detail,
+                }) {
+                    cb.on_file_transfer(session_token, &json);
+                }
+            };
+            let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            let res = rc_viewer::clipboard::push_file(conn, &name, &src, |done, total| {
+                emit("progress", done, total, "");
+            })
+            .await;
+            let _ = std::fs::remove_file(&src);
+            match res {
+                Ok(saved_path) => emit("done", size, size, &saved_path),
+                Err(e) => emit("error", 0, 0, &format!("{e:#}")),
+            }
+        });
+    }
+
+    /// Saves or clears a computer's Wake-on-LAN MAC address (`AA:BB:CC:DD:EE:FF`).
+    pub fn set_device_mac(&self, id_hex: &str, mac_raw: &str) -> Result<String, String> {
+        let target = id_hex
+            .trim()
+            .parse::<EndpointId>()
+            .map_err(|_| "设备 ID 无效".to_string())?;
+        let trimmed = mac_raw.trim();
+        let norm = if trimmed.is_empty() {
+            None
+        } else {
+            let parsed = parse_wol_mac(trimmed).map_err(|e| e.to_string())?;
+            Some(format_wol_mac(parsed))
+        };
+        self.inner.store.lock().unwrap().set_device_mac(&target, norm.clone());
+        emit_devices(&self.inner);
+        Ok(norm.unwrap_or_default())
+    }
+
+    /// Sends Wake-on-LAN Magic Packets (`FF*6 + MAC*16` on UDP ports 9 and 7) across all local LAN broadcasts.
+    pub fn wake_device(&self, id_hex: &str, mac_override: &str) -> Result<String, String> {
+        let target = id_hex
+            .trim()
+            .parse::<EndpointId>()
+            .map_err(|_| "设备 ID 无效".to_string())?;
+        let mac_str = if !mac_override.trim().is_empty() {
+            let parsed = parse_wol_mac(mac_override).map_err(|e| e.to_string())?;
+            let norm = format_wol_mac(parsed);
+            self.inner.store.lock().unwrap().set_device_mac(&target, Some(norm.clone()));
+            emit_devices(&self.inner);
+            norm
+        } else {
+            self.inner
+                .store
+                .lock()
+                .unwrap()
+                .device_mac(&target)
+                .ok_or_else(|| "该电脑尚未保存网卡 MAC，请先填写 MAC 地址".to_string())?
+        };
+        let mac = parse_wol_mac(&mac_str).map_err(|e| e.to_string())?;
+        let pkt = build_wol_magic_packet(mac);
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("创建 UDP 套接字失败: {e}"))?;
+        let _ = sock.set_broadcast(true);
+
+        let mut dest_ips = self.inner.broadcasts.lock().unwrap().clone();
+        if !dest_ips.contains(&Ipv4Addr::BROADCAST) {
+            dest_ips.push(Ipv4Addr::BROADCAST);
+        }
+        let mut sent = 0usize;
+        for ip in dest_ips {
+            for port in [9u16, 7u16] {
+                if sock.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(ip, port))).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+        if sent == 0 {
+            return Err("发送唤醒魔术包失败（请确认手机已连接 Wi-Fi 局域网）".into());
+        }
+        Ok(format!("已向 {mac_str} 发送唤醒包，请等待 10–30 秒开机上线"))
     }
 
     pub fn remember_device(&self, id_hex: &str) {
@@ -3814,6 +4103,7 @@ fn emit_devices(inner: &Arc<Inner>) {
             } else {
                 p.name.clone()
             };
+            let wol_mac = st.device_mac(id).unwrap_or_default();
             let has_self_hosted_relay =
                 net_util::has_self_hosted_relay(&own_relays, &p.candidate_relays());
             list.push(DeviceItemJson {
@@ -3829,6 +4119,7 @@ fn emit_devices(inner: &Arc<Inner>) {
                 has_self_hosted_relay,
                 ask: p.ask.as_str().into(),
                 error,
+                wol_mac,
             });
         }
     }
@@ -4298,6 +4589,8 @@ mod keep_tests {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            av1_supported: AtomicBool::new(false),
+            codec_pref: AtomicU8::new(rc_proto::proto::CODEC_PREF_AUTO),
         };
 
         // Temporary display creation does not stage or save headless preferences.
@@ -4443,6 +4736,8 @@ mod keep_tests {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            av1_supported: AtomicBool::new(false),
+            codec_pref: AtomicU8::new(rc_proto::proto::CODEC_PREF_AUTO),
         });
 
         let server_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -4488,5 +4783,22 @@ mod keep_tests {
         server_ep.close().await;
         client_ep.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wol_mac_parsing_and_magic_packet_layout() {
+        let mac = parse_wol_mac("aa-bb-cc-11-22-33").unwrap();
+        assert_eq!(format_wol_mac(mac), "AA:BB:CC:11:22:33");
+        assert_eq!(parse_wol_mac("AABBCCDDEEFF").unwrap(), [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert!(parse_wol_mac("00:00:00:00:00:00").is_err());
+        assert!(parse_wol_mac("FF:FF:FF:FF:FF:FF").is_err());
+        assert!(parse_wol_mac("invalid").is_err());
+
+        let pkt = build_wol_magic_packet(mac);
+        assert_eq!(pkt.len(), 102);
+        assert!(pkt[..6].iter().all(|&b| b == 0xFF));
+        for chunk in pkt[6..].chunks_exact(6) {
+            assert_eq!(chunk, &mac);
+        }
     }
 }

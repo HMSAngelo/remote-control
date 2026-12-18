@@ -135,6 +135,7 @@ fun DevicesScreen(
     onForgetDevice: (DeviceItem) -> Unit,
     onRenameDevice: (DeviceItem, String) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onWakeDevice: (DeviceItem) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -410,6 +411,7 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onWakeDevice = onWakeDevice,
                                 )
                             }
                         } else if (state.devices.isEmpty()) {
@@ -465,6 +467,7 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onWakeDevice = onWakeDevice,
                                 )
                             }
                         }
@@ -942,6 +945,7 @@ private fun DeviceGroupSection(
     onCancelRemember: (DeviceItem) -> Unit,
     onForgetDevice: (DeviceItem) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onWakeDevice: (DeviceItem) -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -978,6 +982,7 @@ private fun DeviceGroupSection(
                                     onCancelAsk = { onCancelRemember(device) },
                                     onForget = { onForgetDevice(device) },
                                     onRetry = { onRetryDevice(device) },
+                        onWake = { onWakeDevice(device) },
                                 )
                             }
                         }
@@ -1006,6 +1011,7 @@ private fun DeviceGroupSection(
                         onCancelAsk = { onCancelRemember(device) },
                         onForget = { onForgetDevice(device) },
                         onRetry = { onRetryDevice(device) },
+                        onWake = { onWakeDevice(device) },
                     )
                     if (idx < devices.lastIndex) {
                         HairlineDivider(modifier = Modifier.padding(start = 68.dp))
@@ -1032,6 +1038,7 @@ private fun DeviceRow(
     onCancelAsk: () -> Unit,
     onForget: () -> Unit,
     onRetry: () -> Unit,
+    onWake: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1253,6 +1260,14 @@ private fun DeviceRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (isOffline && device.remembered && device.wolMac.isNotBlank()) {
+                        RowPillButton(
+                            label = if (s.isEn) "Wake" else "唤醒",
+                            fg = c.accent,
+                            bg = c.bgField,
+                            onClick = onWake,
+                        )
+                    }
                     if (device.isOnline && device.form != "phone" && device.form != "tablet") {
                         RowPillButton(
                             label = if (s.isEn) "Extend" else "副屏",

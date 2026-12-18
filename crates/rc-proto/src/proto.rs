@@ -84,6 +84,8 @@ pub const STREAM_FILE: u8 = 2;
 pub const STREAM_AUDIO: u8 = 3;
 /// First byte of a unidirectional auxiliary stream: low-priority `AppIcon` / `WindowThumb` frames.
 pub const STREAM_AUX: u8 = 4;
+/// First byte of a bidirectional stream: direct client-to-host file upload (v1.9+).
+pub const STREAM_FILE_PUSH: u8 = 5;
 
 /// Video payload header: flags, stream width, stream height, host time from
 /// the screen update to the encoded frame in microseconds.
@@ -92,6 +94,7 @@ const F_KEY: u8 = 1;
 const F_HEVC: u8 = 2;
 const F_444: u8 = 4;
 const F_HDR: u8 = 8;
+const F_AV1: u8 = 16;
 
 /// Hello capability bits: what the viewer can decode besides H.264.
 pub const CAN_HEVC: u8 = 1;
@@ -125,6 +128,12 @@ pub const INFO_GAMEPAD_DGRAM_SUPPORTED: u8 = 64;
 /// Host supports v1.8+ stream extensions (`Msg::AdaptiveBitrate` tag 98,
 /// `Msg::SetHdr` tag 99, `Msg::HdrState` tag 100, and `FrameHeader::hdr`).
 pub const INFO_STREAM_EXT_SUPPORTED: u8 = 128;
+
+/// Optional v1.9+ trailing `ext2` flags byte appended to `Msg::Info` (ignored by v1.8 and earlier viewers).
+pub const INFO_EXT2_AV1_SUPPORTED: u8 = 1;
+pub const INFO_EXT2_FILE_PUSH_SUPPORTED: u8 = 2;
+pub const INFO_EXT2_CODEC_PREF_SUPPORTED: u8 = 4;
+pub const INFO_EXT2_HOST_WOL_MAC: u8 = 8;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -250,6 +259,14 @@ pub struct Streaming {
     pub gamepad_dgram_supported: bool,
     /// Host supports v1.8+ stream extensions (`AdaptiveBitrate`, `SetHdr`, `HdrState`).
     pub stream_ext_supported: bool,
+    /// Host has hardware AV1 encoding available (v1.9+ optional trailing extension on `Msg::Info`).
+    pub av1_supported: bool,
+    /// Host accepts direct client-to-host file uploads on `STREAM_FILE_PUSH` (v1.9+ optional trailing extension).
+    pub file_push_supported: bool,
+    /// Host understands `Msg::SetCodecPref` (tag 101) (v1.9+ optional trailing extension).
+    pub codec_pref_supported: bool,
+    /// Host primary physical MAC address for Wake-on-LAN auto-provisioning (v1.9+ optional trailing extension).
+    pub host_wol_mac: Option<[u8; 6]>,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -339,9 +356,11 @@ pub struct FrameHeader {
     pub key: bool,
     /// HEVC instead of H.264.
     pub hevc: bool,
+    /// AV1 instead of H.264/HEVC (`F_AV1`).
+    pub av1: bool,
     /// HEVC Main 4:4:4 (a new decoder for it).
     pub yuv444: bool,
-    /// 10-bit HDR10 (PQ ST.2084 / BT.2020, HEVC Main10 / P010).
+    /// 10-bit HDR10 (PQ ST.2084 / BT.2020, HEVC Main10 / AV1 10-bit / P010).
     pub hdr: bool,
     pub width: u16,
     pub height: u16,
@@ -349,12 +368,24 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    /// Numeric codec id matching JNI/mobile decoders: 0 = H.264, 1 = HEVC, 2 = AV1.
+    pub fn codec_id(&self) -> i32 {
+        if self.av1 {
+            2
+        } else if self.hevc {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; FRAME_HDR] {
         let mut out = [0u8; FRAME_HDR];
         out[0] = if self.key { F_KEY } else { 0 }
             | if self.hevc { F_HEVC } else { 0 }
             | if self.yuv444 { F_444 } else { 0 }
-            | if self.hdr { F_HDR } else { 0 };
+            | if self.hdr { F_HDR } else { 0 }
+            | if self.av1 { F_AV1 } else { 0 };
         out[1..3].copy_from_slice(&self.width.to_be_bytes());
         out[3..5].copy_from_slice(&self.height.to_be_bytes());
         out[5..9].copy_from_slice(&self.host_us.to_be_bytes());
@@ -372,6 +403,7 @@ impl FrameHeader {
         let h = FrameHeader {
             key: b[0] & F_KEY != 0,
             hevc: b[0] & F_HEVC != 0,
+            av1: b[0] & F_AV1 != 0,
             yuv444: b[0] & F_444 != 0,
             hdr: b[0] & F_HDR != 0,
             width: u16::from_be_bytes([b[1], b[2]]),
@@ -699,6 +731,9 @@ pub enum Msg {
     SetHdr { mode: u8 },
     /// Host -> viewer: host display HDR availability and whether the active stream is 10-bit HDR10.
     HdrState { host_hdr: bool, streaming_hdr: bool },
+    /// Viewer -> host: preferred video codec (`CODEC_PREF_*`) and whether this viewer has hardware AV1 decode.
+    /// Only sent when host `Msg::Info` sets `INFO_EXT2_CODEC_PREF_SUPPORTED`.
+    SetCodecPref { pref: u8, can_av1: bool },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -749,6 +784,12 @@ pub const ADAPTIVE_OFF: u8 = 3;
 pub const HDR_MODE_OFF: u8 = 0;
 pub const HDR_MODE_AUTO: u8 = 1;
 pub const HDR_MODE_ON: u8 = 2;
+
+/// Viewer-requested video codec preference (`Msg::SetCodecPref`).
+pub const CODEC_PREF_AUTO: u8 = 0;
+pub const CODEC_PREF_AV1: u8 = 1;
+pub const CODEC_PREF_HEVC: u8 = 2;
+pub const CODEC_PREF_H264: u8 = 3;
 
 pub const GDRIVER_NOT_INSTALLED: u8 = 0;
 pub const GDRIVER_INSTALLING: u8 = 1;
@@ -1109,6 +1150,7 @@ impl Msg {
             Msg::AdaptiveBitrate { .. } => 98,
             Msg::SetHdr { .. } => 99,
             Msg::HdrState { .. } => 100,
+            Msg::SetCodecPref { .. } => 101,
         }
     }
 
@@ -1215,6 +1257,16 @@ impl Msg {
                 let gp_dgram = if s.gamepad_dgram_supported { INFO_GAMEPAD_DGRAM_SUPPORTED } else { 0 };
                 let stream_ext = if s.stream_ext_supported { INFO_STREAM_EXT_SUPPORTED } else { 0 };
                 w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | gp_dgram | stream_ext);
+                let ext2 = if s.av1_supported { INFO_EXT2_AV1_SUPPORTED } else { 0 }
+                    | if s.file_push_supported { INFO_EXT2_FILE_PUSH_SUPPORTED } else { 0 }
+                    | if s.codec_pref_supported { INFO_EXT2_CODEC_PREF_SUPPORTED } else { 0 }
+                    | if s.host_wol_mac.is_some() { INFO_EXT2_HOST_WOL_MAC } else { 0 };
+                if ext2 != 0 {
+                    w.u8(ext2);
+                    if let Some(wol) = s.host_wol_mac {
+                        w.0.extend_from_slice(&wol);
+                    }
+                }
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1395,6 +1447,9 @@ impl Msg {
             Msg::HdrState { host_hdr, streaming_hdr } => {
                 w.u8(*host_hdr as u8).u8(*streaming_hdr as u8);
             }
+            Msg::SetCodecPref { pref, can_av1 } => {
+                w.u8(*pref).u8(*can_av1 as u8);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1450,6 +1505,22 @@ impl Msg {
             10 => {
                 let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
                 let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
+                let (av1_supported, file_push_supported, codec_pref_supported, host_wol_mac) = if !r.0.is_empty() {
+                    let ext2 = r.u8()?;
+                    let wol = if ext2 & INFO_EXT2_HOST_WOL_MAC != 0 && r.0.len() >= 6 {
+                        Some(r.take::<6>()?)
+                    } else {
+                        None
+                    };
+                    (
+                        ext2 & INFO_EXT2_AV1_SUPPORTED != 0,
+                        ext2 & INFO_EXT2_FILE_PUSH_SUPPORTED != 0,
+                        ext2 & INFO_EXT2_CODEC_PREF_SUPPORTED != 0,
+                        wol,
+                    )
+                } else {
+                    (false, false, false, None)
+                };
                 Msg::Info { width, height, encoder, streaming: Streaming {
                     fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0,
                     detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
@@ -1458,6 +1529,10 @@ impl Msg {
                     host_mac: f & INFO_HOST_MAC != 0,
                     gamepad_dgram_supported: f & INFO_GAMEPAD_DGRAM_SUPPORTED != 0,
                     stream_ext_supported: f & INFO_STREAM_EXT_SUPPORTED != 0,
+                    av1_supported,
+                    file_push_supported,
+                    codec_pref_supported,
+                    host_wol_mac,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1643,6 +1718,7 @@ impl Msg {
             98 => Msg::AdaptiveBitrate { mode: r.u8()? },
             99 => Msg::SetHdr { mode: r.u8()? },
             100 => Msg::HdrState { host_hdr: r.u8()? != 0, streaming_hdr: r.u8()? != 0 },
+            101 => Msg::SetCodecPref { pref: r.u8()?, can_av1: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1734,9 +1810,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, gamepad_dgram_supported: true, stream_ext_supported: true } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, gamepad_dgram_supported: false, stream_ext_supported: false } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, gamepad_dgram_supported: true, stream_ext_supported: true, av1_supported: true, file_push_supported: true, codec_pref_supported: true, host_wol_mac: Some([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33]) } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported: false, ..Default::default() } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, gamepad_dgram_supported: false, stream_ext_supported: false, ..Default::default() } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1904,6 +1980,7 @@ mod tests {
                 host_mac,
                 gamepad_dgram_supported: false,
                 stream_ext_supported: false,
+                ..Default::default()
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -1946,7 +2023,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported, stream_ext_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, gamepad_dgram_supported: false, stream_ext_supported, ..Default::default() },
                 };
                 let legacy = info(false, false).encode();
                 let mut upgraded = info(true, false).encode();
@@ -2060,13 +2137,20 @@ mod tests {
 
     #[test]
     fn frame_header_round_trips() {
-        for hdr in [false, true] {
-            let h = FrameHeader { key: true, hevc: true, yuv444: !hdr, hdr, width: 3840, height: 2160, host_us: 4_321 };
+        for (hevc, av1, hdr) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let h = FrameHeader { key: true, hevc, av1, yuv444: hevc && !hdr, hdr, width: 3840, height: 2160, host_us: 4_321 };
             let bytes = h.to_bytes();
             let mut v = Vec::new();
             h.write(&mut v);
             assert_eq!(v.as_slice(), &bytes);
             assert_eq!(FrameHeader::parse(&bytes), Some((h, &[][..])));
+            assert_eq!(h.codec_id(), if av1 { 2 } else if hevc { 1 } else { 0 });
             v.push(9);
             assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
             assert!(FrameHeader::parse(&v[..4]).is_none());
@@ -2074,7 +2158,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_bitrate_and_hdr_messages_round_trip() {
+    fn adaptive_bitrate_hdr_and_v19_codec_pref_round_trip() {
         let msgs = [
             Msg::AdaptiveBitrate { mode: ADAPTIVE_BALANCED },
             Msg::AdaptiveBitrate { mode: ADAPTIVE_CONSERVATIVE },
@@ -2085,11 +2169,49 @@ mod tests {
             Msg::SetHdr { mode: HDR_MODE_ON },
             Msg::HdrState { host_hdr: false, streaming_hdr: false },
             Msg::HdrState { host_hdr: true, streaming_hdr: true },
+            Msg::SetCodecPref { pref: CODEC_PREF_AUTO, can_av1: true },
+            Msg::SetCodecPref { pref: CODEC_PREF_AV1, can_av1: true },
+            Msg::SetCodecPref { pref: CODEC_PREF_HEVC, can_av1: false },
+            Msg::SetCodecPref { pref: CODEC_PREF_H264, can_av1: false },
         ];
         for m in msgs {
             let wire = m.encode();
             assert_eq!(Msg::decode(&wire[4..]).unwrap(), m);
         }
+
+        // v1.9 Info trailing ext2 + WoL MAC must round-trip and stay backward compatible with v1.8 prefix.
+        let v18 = Msg::Info {
+            width: 2560,
+            height: 1440,
+            encoder: "NVENC AV1".into(),
+            streaming: Streaming {
+                fps: 120,
+                max_kbps: 80_000,
+                stream_ext_supported: true,
+                ..Default::default()
+            },
+        };
+        let v19 = Msg::Info {
+            width: 2560,
+            height: 1440,
+            encoder: "NVENC AV1".into(),
+            streaming: Streaming {
+                fps: 120,
+                max_kbps: 80_000,
+                stream_ext_supported: true,
+                av1_supported: true,
+                file_push_supported: true,
+                codec_pref_supported: true,
+                host_wol_mac: Some([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]),
+                ..Default::default()
+            },
+        };
+        let w18 = v18.encode();
+        let w19 = v19.encode();
+        assert_eq!(&w18[4..], &w19[4..4 + (w18.len() - 4)], "v1.8 decoder sees identical prefix");
+        assert_eq!(w19.len(), w18.len() + 1 + 6, "ext2 byte + 6-byte MAC trailer");
+        assert_eq!(Msg::decode(&w19[4..]).unwrap(), v19);
+        assert_eq!(Msg::decode(&w18[4..]).unwrap(), v18);
     }
 
     #[test]

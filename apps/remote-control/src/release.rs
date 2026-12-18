@@ -1,7 +1,7 @@
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 #[cfg(any(test, win_mac_desktop))]
-pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
+pub const GITHUB_URL: &str = "https://github.com/HMSAngelo/remote-control";
 
 #[cfg(windows)]
 pub const MANIFEST: &str = "latest.json";
@@ -17,13 +17,7 @@ pub fn manifest_urls() -> Vec<String> {
 
 #[cfg(any(test, win_mac_desktop))]
 pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
-    const CNB_REPO: &str = "peteroooooooo/remote-control";
-    let mut urls = Vec::with_capacity(2);
-    if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{manifest}"));
-    }
-    urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
-    urls
+    vec![format!("{GITHUB_URL}/releases/latest/download/{manifest}")]
 }
 
 #[cfg(all(test, target_os = "linux"))]

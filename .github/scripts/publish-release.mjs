@@ -17,7 +17,7 @@ const inheritPc = process.env.INHERIT_PC === '1';
 const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 
 function stripTagPrefix(rawTag) {
-  return rawTag.replace(/^(?:pc-|android-|relay-)?v/, '');
+  return rawTag.replace(/^(?:pc-|windows-|android-|relay-)?v/, '');
 }
 
 function resolveReleaseNotes(rawTag, version) {
@@ -89,15 +89,22 @@ async function buildManifest() {
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
     const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
-    const seed = Buffer.from(signingKeyHex, 'hex');
-    if (seed.length !== 32) {
-      throw new Error(`UPDATE_SIGNING_KEY must be 64 hex chars, got ${signingKeyHex.length}`);
+    if (!/^[a-f0-9]{64}$/i.test(signingKeyHex)) {
+      throw new Error('UPDATE_SIGNING_KEY must contain exactly 64 hex characters');
     }
+    const seed = Buffer.from(signingKeyHex, 'hex');
     const privKey = crypto.createPrivateKey({
       key: Buffer.concat([pkcs8Prefix, seed]),
       format: 'der',
       type: 'pkcs8',
     });
+
+    const updateRs = fs.readFileSync(new URL('../../apps/remote-control/src/update.rs', import.meta.url), 'utf8');
+    const pinnedKey = updateRs.match(/const UPDATE_PUBLIC_KEY_HEX: &str = "([0-9a-f]{64})";/)?.[1];
+    const actualKey = crypto.createPublicKey(privKey).export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+    if (!pinnedKey || actualKey !== pinnedKey) {
+      throw new Error('UPDATE_SIGNING_KEY does not match the Windows updater public key');
+    }
 
     const payload = Buffer.from(`remote-control-update-v1\n${version}\n${sha256}\n`, 'utf8');
     const sig = crypto.sign(null, payload, privKey).toString('hex');

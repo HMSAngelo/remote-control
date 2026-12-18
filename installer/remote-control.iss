@@ -1,5 +1,7 @@
-﻿#define MyAppName "Remote Control"
-#define MyAppVersion "1.8.0"
+#define MyAppName "Remote Control"
+#ifndef MyAppVersion
+#define MyAppVersion "1.9.1"
+#endif
 #define MyAppPublisher "Remote Control"
 #define MyAppExeName "remote-control.exe"
 #define MyAppSourceExe "..\dist\remote-control-v" + MyAppVersion + "-windows-x64.exe"
@@ -8,6 +10,8 @@
 AppId={{7E8E7A2B-4F31-4B62-9C7C-9A0E8B3D2C10}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}

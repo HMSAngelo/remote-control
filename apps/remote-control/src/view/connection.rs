@@ -358,18 +358,23 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     // Every window of this device takes the picture the others chose: that
     // choice is the device's line, so each window only watches that file.
     crate::quality::follow_shared(a.id.to_string());
-    // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
+    // Whether HEVC (and its 4:4:4) and AV1 decode here in hardware, found out while connecting.
     #[cfg(windows)]
-    let hevc = std::thread::spawn(|| -> Result<u8> {
+    let hevc = std::thread::spawn(|| -> Result<(u8, bool)> {
         mf::init_thread()?;
         let gpu = Gpu::default_adapter()?;
-        Decoder::available(&gpu.device, Codec::Hevc)?;
-        Ok(CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 })
+        let can_av1 = Decoder::available(&gpu.device, Codec::Av1).is_ok();
+        let hevc_caps = if Decoder::available(&gpu.device, Codec::Hevc).is_ok() {
+            CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 }
+        } else {
+            0
+        };
+        Ok((hevc_caps, can_av1))
     });
     #[cfg(not(windows))]
-    let hevc = std::thread::spawn(|| -> Result<u8> {
+    let hevc = std::thread::spawn(|| -> Result<(u8, bool)> {
         let _ = CAN_HEVC444;
-        render::hevc_caps()
+        Ok((render::hevc_caps()?, false))
     });
     crate::cc::set_pacing_gain(a.floor_pacing);
     let mut link = Link::new(a, secret, proof.clone());
@@ -432,14 +437,19 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         net::DialResult::TimedOut => Err(anyhow!(no_answer)),
     };
     let r = connected.and_then(|conn| {
-        let caps = match hevc.join() {
-            Ok(Ok(caps)) => caps,
+        let (dec_caps, can_av1) = match hevc.join() {
+            Ok(Ok((caps, av1))) => (caps, av1),
             Ok(Err(e)) => {
-                log!("no HEVC decoding here ({e:#}); asking for H.264");
-                0
+                log!("no hardware HEVC/AV1 decoding here ({e:#}); asking for H.264");
+                (0, false)
             }
-            Err(_) => 0,
-        } | crate::proto::CAN_NO_WINDOWS
+            Err(_) => (0, false),
+        };
+        crate::quality::set_viewer_can_av1(can_av1);
+        if can_av1 {
+            log!("viewer GPU supports hardware AV1 decoding");
+        }
+        let caps = dec_caps | crate::proto::CAN_NO_WINDOWS
             | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
             | if a.display.is_some() {
                 crate::proto::CAN_DETACHED_DISPLAY

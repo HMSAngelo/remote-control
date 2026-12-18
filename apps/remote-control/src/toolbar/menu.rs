@@ -98,6 +98,13 @@ pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
                 .collect(),
         ),
         (
+            tr("低延迟", "VRR"),
+            vec![
+                (Chip::Vrr(true), tr("开启", "On").into()),
+                (Chip::Vrr(false), tr("关闭", "Off").into()),
+            ],
+        ),
+        (
             tr("缩放", "Scaling"),
             quality::SCALE_MODES
                 .iter()
@@ -105,6 +112,15 @@ pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
                 .collect(),
         ),
     ];
+    if matches!(quality::streaming(), Some((_, s)) if s.codec_pref_supported) {
+        rows.push((
+            tr("编码", "Codec"),
+            quality::CODEC_MODES
+                .iter()
+                .map(|&cd| (Chip::Codec(cd), cd.label().to_string()))
+                .collect(),
+        ));
+    }
     // Only when both computers can (YUV 4:4:4: HEVC on the graphics cards of both).
     if matches!(quality::streaming(), Some((_, s)) if s.can444) {
         rows.push((

@@ -189,6 +189,7 @@ pub fn switched() -> bool {
 
 /// Whether the current process itself is running inside a Windows Remote
 /// Desktop (RDP) session.
+#[allow(dead_code)]
 pub fn in_rdp_session() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }

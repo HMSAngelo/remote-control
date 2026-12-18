@@ -125,7 +125,7 @@ class VideoDecoder(
     private var activeSurface: Surface? = null
     private var activeLayer: Int = -1
     private val layerSurfaces = HashMap<Int, Surface>(2)
-    private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC
+    private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC, 2 = AV1
     private var configuredHdr: Boolean = false
     @Volatile private var configuredWidth: Int = 0
     @Volatile private var configuredHeight: Int = 0
@@ -545,7 +545,11 @@ class VideoDecoder(
         requiredInputBytes: Int = minInputSizeBytes,
     ): Boolean {
         releaseCodecLocked()
-        val mime = if (codecType == 1) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mime = when (codecType) {
+            2 -> MediaFormat.MIMETYPE_VIDEO_AV1
+            1 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
         val w = width.coerceAtLeast(64)
         val h = height.coerceAtLeast(64)
         val targetInputBytes = maxOf(requiredInputBytes, (w * h) / 2, 1_572_864)
@@ -596,6 +600,17 @@ class VideoDecoder(
                         if (supportsMain10) {
                             runCatching {
                                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                            }
+                        }
+                    } else if (hdr && codecType == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val supportsAv1Main10 = caps?.profileLevels?.any {
+                            it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
+                                it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10 ||
+                                it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
+                        } == true
+                        if (supportsAv1Main10) {
+                            runCatching {
+                                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10)
                             }
                         }
                     }
@@ -701,7 +716,12 @@ class VideoDecoder(
         val now = SystemClock.uptimeMillis()
         if (now - lastErrorReportedMs > 4_000L) {
             lastErrorReportedMs = now
-            onDecodeError(decoderToken, "视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"}${if (hdr) " HDR10" else ""} ${w}x${h}）：${lastError ?: "不支持"}")
+            val codecLabel = when (codecType) {
+                2 -> "AV1"
+                1 -> "HEVC"
+                else -> "H.264"
+            }
+            onDecodeError(decoderToken, "视频解码器初始化失败（$codecLabel${if (hdr) " HDR10" else ""} ${w}x${h}）：${lastError ?: "不支持"}")
         }
         releaseCodecLocked()
         return false

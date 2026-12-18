@@ -391,7 +391,6 @@ jobs:
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
           OUT_MANIFEST: release-dist/latest.json
           GITHUB_REPO: ${{ github.repository }}
-          CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: node .github/scripts/publish-release.mjs --manifest
 
@@ -403,14 +402,3 @@ jobs:
           body: ${{ needs.plan.outputs.build_macos == 'true' && '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。' || '' }}
           generate_release_notes: true
           make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
-
-      - name: Sync release to CNB
-        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
-        env:
-          TAG: ${{ needs.plan.outputs.tag }}
-          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
-          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
-          OUT_MANIFEST: release-dist/latest.json
-          CNB_REPO: peteroooooooo/remote-control
-          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        run: node .github/scripts/publish-release.mjs --sync-cnb

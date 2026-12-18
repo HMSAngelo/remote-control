@@ -158,8 +158,8 @@ internal fun Modifier.externalMousePointerInput(
                                 degrees = uncapturedRotDeg,
                                 naturalScroll = st.naturalScroll,
                             )
-                            swipeAccumX += uH
-                            swipeAccumY += uV
+                            swipeAccumX += uH * st.touchpadScrollSpeed
+                            swipeAccumY += uV * st.touchpadScrollSpeed
                             if (abs(swipeAccumY) >= 20f) {
                                 val step = swipeAccumY.toInt()
                                 swipeAccumY -= step.toFloat()
@@ -228,7 +228,7 @@ internal fun Modifier.externalMousePointerInput(
             }
 
             fun moveMouseTo(pos: Offset) {
-                if (uncapturedRotDeg == 0) {
+                if (uncapturedRotDeg == 0 && st.touchpadSensitivity == 1.0f) {
                     lastRawMousePos = pos
                     bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
                         bridge.setCursorNorm(nx, ny)
@@ -247,7 +247,9 @@ internal fun Modifier.externalMousePointerInput(
                     }
                     return
                 }
-                val (rx, ry) = TouchpadTransform.rotateDelta(pos.x - prev.x, pos.y - prev.y, uncapturedRotDeg)
+                val (rawRx, rawRy) = TouchpadTransform.rotateDelta(pos.x - prev.x, pos.y - prev.y, uncapturedRotDeg)
+                val rx = rawRx * st.touchpadSensitivity
+                val ry = rawRy * st.touchpadSensitivity
                 if (rx != 0f || ry != 0f) {
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
@@ -286,8 +288,8 @@ internal fun Modifier.externalMousePointerInput(
                         degrees = uncapturedRotDeg,
                         naturalScroll = st.naturalScroll,
                     )
-                    val v = (sv * 120f).roundToInt()
-                    val h = (sh * 120f).roundToInt()
+                    val v = (sv * 120f * st.touchpadScrollSpeed).roundToInt()
+                    val h = (sh * 120f * st.touchpadScrollSpeed).roundToInt()
                     if (v != 0) bridge.onWheel(v, false)
                     if (h != 0) bridge.onWheel(h, true)
                     mouseChange.consume()

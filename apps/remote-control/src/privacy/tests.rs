@@ -112,7 +112,7 @@ fn issue33_privacy_uses_only_explicit_specs() {
     let saved_spec = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 125 };
     let mut hello = VdisplayHello { auto_spec, saved_spec, ..Default::default() };
     for (mode, want) in [(0, None), (1, Some(auto_spec)), (2, Some(saved_spec)),
-        (PRIVACY_CUSTOM_ONLY, Some(saved_spec)), (255, None)] {
+        (PRIVACY_CUSTOM_ONLY, Some(saved_spec)), (PRIVACY_FOLLOW_ONLY, Some(auto_spec)), (255, None)] {
         hello.auto_mode = mode;
         assert_eq!(preferred_spec(&hello), want);
     }

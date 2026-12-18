@@ -196,14 +196,14 @@ class GameMouseCapture(private val vm: RcViewModel) {
                     lastTouchpadY = curY
                 }
                 val (rx, ry) = TouchpadTransform.rotateDelta(dx, dy, rotDeg)
-                motion.add(rx, ry)
+                motion.add(rx * state.touchpadSensitivity, ry * state.touchpadSensitivity)
             }
             MotionEvent.ACTION_SCROLL -> {
                 val rawH = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
                 val rawV = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
                 val (sh, sv) = TouchpadTransform.transformScroll(rawH, rawV, rotDeg, state.naturalScroll)
-                val v = (sv * 120f).toInt()
-                val h = (sh * 120f).toInt()
+                val v = (sv * 120f * state.touchpadScrollSpeed).toInt()
+                val h = (sh * 120f * state.touchpadScrollSpeed).toInt()
                 if (v != 0) vm.sendWheel(v, false)
                 if (h != 0) vm.sendWheel(h, true)
             }

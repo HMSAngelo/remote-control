@@ -19,6 +19,7 @@ import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
@@ -295,6 +296,77 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val videoRate = state.streamMeta.fps.takeIf { it > 0 } ?: state.quality.fpsPreset
+            LaunchedEffect(state.layer, videoRate) {
+                val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
+                if (disp != null) {
+                    val attrs = window.attributes
+                    if (state.layer == AppLayer.Fullscreen && videoRate > 0) {
+                        val cur = disp.mode
+                        val sameRes = disp.supportedModes.filter {
+                            it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
+                        }
+                        val targetMode = sameRes.filter {
+                            val multiple = kotlin.math.round(it.refreshRate / videoRate)
+                            multiple >= 1f && kotlin.math.abs(it.refreshRate - multiple * videoRate) <= 1f
+                        }.minByOrNull { it.refreshRate }
+                            ?: sameRes.filter { it.refreshRate >= videoRate - 1f }.minByOrNull { it.refreshRate }
+                            ?: sameRes.maxByOrNull { it.refreshRate }
+                        if (targetMode != null) {
+                            var changed = false
+                            if (attrs.preferredDisplayModeId != targetMode.modeId) {
+                                attrs.preferredDisplayModeId = targetMode.modeId
+                                changed = true
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                attrs.preferredRefreshRate != targetMode.refreshRate
+                            ) {
+                                attrs.preferredRefreshRate = targetMode.refreshRate
+                                changed = true
+                            }
+                            if (changed) {
+                                runCatching { window.attributes = attrs }
+                            }
+                        }
+                    } else if (attrs.preferredDisplayModeId != 0 ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attrs.preferredRefreshRate != 0f)
+                    ) {
+                        attrs.preferredDisplayModeId = 0
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            attrs.preferredRefreshRate = 0f
+                        }
+                        runCatching { window.attributes = attrs }
+                    }
+                }
+            }
+
+            val uploadFilesLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenMultipleDocuments(),
+            ) { uris ->
+                if (uris.isNotEmpty()) {
+                    vm.pushStagedFilesToHost(uris)
+                }
+            }
+
+            DisposableEffect(Unit) {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+                    val current = vm.ui.value
+                    if (!current.clipboardSyncEnabled || current.sessionPhase != com.rc.android.model.SessionPhase.Connected ||
+                        !hasWindowFocus()
+                    ) return@OnPrimaryClipChangedListener
+                    val clip = cm?.primaryClip ?: return@OnPrimaryClipChangedListener
+                    if (clip.itemCount > 0) {
+                        val txt = clip.getItemAt(0)?.text?.toString().orEmpty()
+                        if (txt.isNotEmpty()) {
+                            vm.syncLocalClipboardToHost(txt)
+                        }
+                    }
+                }
+                cm?.addPrimaryClipChangedListener(listener)
+                onDispose { cm?.removePrimaryClipChangedListener(listener) }
+            }
+
             LaunchedEffect(state.layer, state.streamingHdr) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     val wantColorMode = if (state.layer == AppLayer.Fullscreen && state.streamingHdr) {
@@ -415,6 +487,7 @@ class MainActivity : ComponentActivity() {
                                         vm.retryDevice(it.id)
                                         vm.showToast(strings.toastRechecking)
                                     },
+                                    onWakeDevice = { vm.wakeDevice(it) },
                                 )
                                 settingsTransition.AnimatedVisibility(
                                     visible = { it },
@@ -538,6 +611,23 @@ class MainActivity : ComponentActivity() {
                                     onSetExtendedDisplayEdge = { vm.setExtendedDisplayEdge(it) },
                                     onSetTouchpadRotation = { vm.setTouchpadRotation(it) },
                                     onSetNaturalScroll = { vm.setNaturalScroll(it) },
+                                    onSetTouchpadSensitivity = { vm.setTouchpadSensitivity(it) },
+                                    onSetTouchpadScrollSpeed = { vm.setTouchpadScrollSpeed(it) },
+                                    onSetLowLatencyAudio = { vm.setLowLatencyAudio(it) },
+                                    onSetClipboardSyncEnabled = { vm.setClipboardSyncEnabled(it) },
+                                    onSyncClipboardNow = {
+                                        val cm = getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        val txt = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)?.text?.toString().orEmpty()
+                                        if (txt.isNotEmpty()) {
+                                            vm.syncLocalClipboardToHost(txt, force = true)
+                                            vm.showToast(if (strings.isEn) "Clipboard sent" else "已同步剪贴板文本到电脑")
+                                        } else {
+                                            vm.showToast(if (strings.isEn) "Clipboard is empty" else "本机剪贴板暂无文本")
+                                        }
+                                    },
+                                    onDownloadClipboardFile = { vm.downloadClipboardFile(it) },
+                                    onPickFilesToUpload = { uploadFilesLauncher.launch(arrayOf("*/*")) },
                                     onSetShowScrollWheel = { vm.setShowScrollWheel(it) },
                                     onSetMoonlightShortcuts = { vm.setMoonlightShortcuts(it) },
                                     onSetWinKeyRemap = { vm.setWinKeyRemap(it) },
@@ -850,8 +940,9 @@ class MainActivity : ComponentActivity() {
                 val curY = ev.y
                 if (!rawTouchpadLastX.isNaN() && !rawTouchpadLastY.isNaN()) {
                     val (rx, ry) = TouchpadTransform.rotateDelta(curX - rawTouchpadLastX, curY - rawTouchpadLastY, rotDeg)
-                    val dx = kotlin.math.round(rx).toInt()
-                    val dy = kotlin.math.round(ry).toInt()
+                    val st = vm.ui.value
+                    val dx = kotlin.math.round(rx * st.touchpadSensitivity).toInt()
+                    val dy = kotlin.math.round(ry * st.touchpadSensitivity).toInt()
                     if (dx != 0 || dy != 0) vm.sendMouseDelta(dx, dy)
                 }
                 rawTouchpadLastX = curX
@@ -897,8 +988,8 @@ class MainActivity : ComponentActivity() {
                     val rawH = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
                     val rawV = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     val (sh, sv) = TouchpadTransform.transformScroll(rawH, rawV, rotDeg, st.naturalScroll)
-                    val v = (sv * 120f).toInt()
-                    val h = (sh * 120f).toInt()
+                    val v = (sv * 120f * st.touchpadScrollSpeed).toInt()
+                    val h = (sh * 120f * st.touchpadScrollSpeed).toInt()
                     if (v != 0) vm.sendWheel(v, horizontal = false)
                     if (h != 0) vm.sendWheel(h, horizontal = true)
                     return true

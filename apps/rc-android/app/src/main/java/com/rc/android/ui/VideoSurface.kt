@@ -27,6 +27,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.rc.android.model.VideoScaleMode
 import com.rc.android.video.GlVideoSurfaceView
 import com.rc.android.video.GlVideoTextureView
+import com.rc.android.video.applySurfaceFrameRate
 import kotlin.math.abs
 
 /**
@@ -52,6 +53,7 @@ fun VideoSurface(
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     hideSystemPointer: Boolean = false,
     hdrActive: Boolean = false,
+    targetFps: Int = 0,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -106,6 +108,7 @@ fun VideoSurface(
                                 override fun surfaceCreated(holder: SurfaceHolder) {
                                     val s = holder.surface
                                     if (s != null && s.isValid) {
+                                        applySurfaceFrameRate(s, targetFps)
                                         activeDirectSurface = s
                                         latestReady(s)
                                     }
@@ -119,6 +122,7 @@ fun VideoSurface(
                                 ) {
                                     val s = holder.surface
                                     if (s != null && s.isValid && activeDirectSurface !== s) {
+                                        applySurfaceFrameRate(s, targetFps)
                                         activeDirectSurface = s
                                         latestReady(s)
                                     }
@@ -135,6 +139,9 @@ fun VideoSurface(
                                 }
                             })
                         }
+                    },
+                    update = { view ->
+                        applySurfaceFrameRate(view.holder.surface, targetFps)
                     },
                 )
             }
@@ -169,6 +176,7 @@ fun VideoSurface(
                                     android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL)
                                 }
                             }
+                            view.setTargetFrameRate(targetFps)
                             view.updateRenderParams(
                                 streamW = streamWidth,
                                 streamH = streamHeight,
@@ -186,6 +194,7 @@ fun VideoSurface(
                         }
                     },
                     update = { view ->
+                        view.setTargetFrameRate(targetFps)
                         view.updateRenderParams(
                             streamW = streamWidth,
                             streamH = streamHeight,
