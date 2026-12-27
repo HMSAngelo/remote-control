@@ -273,6 +273,9 @@ enum DesktopCmd {
     FixNet(doctor::FixNetArgs),
     #[command(hide = true)]
     ApplyUpdate(update::ApplyUpdateArgs),
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ApplySetup(update::ApplySetupArgs),
     /// Started by the service manager.
     #[command(hide = true)]
     Service {
@@ -695,6 +698,8 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         DesktopCmd::Deploy(a) => deploy::run_cli(a),
         DesktopCmd::FixNet(a) => doctor::run_fix_net(a),
         DesktopCmd::ApplyUpdate(a) => update::apply_update(a),
+        #[cfg(windows)]
+        DesktopCmd::ApplySetup(a) => update::apply_setup(a),
         DesktopCmd::Service { key } => {
             update::schedule_stale_cleanup();
             service::run(key)

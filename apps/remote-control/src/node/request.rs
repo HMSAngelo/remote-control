@@ -825,7 +825,7 @@ impl Shared {
             let st = self.st.lock().unwrap();
             self.ensure_update_idle(&st, from)?;
             crate::update::spawn_apply_for_attempt(
-                &stage, svc, !svc || self.lobby_open(&st), Some(next_ver), self.opts.key.parent(), Some(&attempt),
+                &stage, svc, !svc || self.lobby_open(&st), Some(next_ver), self.opts.key.parent(), Some(&attempt), &manifest,
             )?;
             self.pending_update.close();
         }

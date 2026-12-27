@@ -1,6 +1,6 @@
 #define MyAppName "Royal Air Force"
 #ifndef MyAppVersion
-#define MyAppVersion "1.9.7"
+#define MyAppVersion "1.9.8"
 #endif
 #define MyAppPublisher "HMSAngelo"
 #define MyAppExeName "remote-control.exe"
@@ -68,8 +68,8 @@ Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated; Tasks: installservice
-Filename: "{app}\{#MyAppExeName}"; Parameters: "vdisplay install"; StatusMsg: "{cm:InstallingVdisplay}"; Flags: runhidden waituntilterminated; Tasks: installvdisplay
+Filename: "{app}\{#MyAppExeName}"; Parameters: "install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated; Tasks: installservice; Check: IsInteractiveInstall
+Filename: "{app}\{#MyAppExeName}"; Parameters: "vdisplay install"; StatusMsg: "{cm:InstallingVdisplay}"; Flags: runhidden waituntilterminated; Tasks: installvdisplay; Check: IsInteractiveInstall
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -77,6 +77,22 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "uninstall-service"; RunOnceId: "
 Filename: "{sys}\sc.exe"; Parameters: "stop remote-control"; RunOnceId: "StopRCService"; Flags: runhidden waituntilterminated
 
 [Code]
+var
+  RestartUpdateService: Boolean;
+
+function IsInteractiveInstall(): Boolean;
+begin
+  Result := ExpandConstant('{param:RAFUPDATE|0}') <> '1';
+end;
+
+procedure DeinitializeSetup();
+var
+  Code: Integer;
+begin
+  if RestartUpdateService then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start remote-control', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 function PreviousInstallation(): Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
@@ -85,8 +101,22 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  RegisteredDir: String;
 begin
   Result := '';
+  if not IsInteractiveInstall() then
+  begin
+    if (not RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{7E8E7A2B-4F31-4B62-9C7C-9A0E8B3D2C10}_is1', 'Inno Setup: App Path', RegisteredDir)) or
+       (CompareText(RemoveBackslashUnlessRoot(RegisteredDir), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) or
+       (not PreviousInstallation()) then
+    begin
+      Result := 'The registered Royal Air Force installation was not found. Update cancelled.';
+      exit;
+    end;
+    if ExpandConstant('{param:RAFRESTARTSERVICE|0}') <> '1' then
+      exit;
+    RestartUpdateService := True;
+  end;
   // Stop any previously installed remote-control Windows service cleanly so
   // upgrades from portable or older versions never fail on locked binaries.
   if Exec(ExpandConstant('{sys}\sc.exe'), 'stop remote-control', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then

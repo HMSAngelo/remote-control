@@ -124,7 +124,7 @@ enum UpdatePhase {
         done: u64,
         total: Option<u64>,
     },
-    ReadyToApply(std::path::PathBuf, String),
+    ReadyToApply(std::path::PathBuf, crate::update::Manifest),
     Error(String),
 }
 
@@ -138,7 +138,7 @@ impl SelfUpdate {
         self.state.lock().unwrap().clone()
     }
 
-    fn take_ready(&self) -> Option<(std::path::PathBuf, String)> {
+    fn take_ready(&self) -> Option<(std::path::PathBuf, crate::update::Manifest)> {
         let mut s = self.state.lock().unwrap();
         if let UpdatePhase::ReadyToApply(path, ver) = &*s {
             let out = (path.clone(), ver.clone());
@@ -217,7 +217,7 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
-                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone()),
+                    Ok(path) => UpdatePhase::ReadyToApply(path, manifest),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -552,7 +552,7 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if let Some((stage, expected_ver)) = self.self_update.take_ready() {
+        if let Some((stage, manifest)) = self.self_update.take_ready() {
             let controlling_others = !self.b.sessions().is_empty();
             let being_controlled = snap.hosting.is_some();
             if controlling_others {
@@ -567,7 +567,7 @@ impl host::LobbyApp for App {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
                     self.toast(Tone::Warn, msg);
-                } else if let Err(e) = crate::update::spawn_apply_for_attempt(&stage, svc, true, Some(&expected_ver), None, None) {
+                } else if let Err(e) = crate::update::spawn_apply_for_attempt(&stage, svc, true, Some(&manifest.version), None, None, &manifest) {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
                     self.toast(Tone::Err, msg);

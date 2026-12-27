@@ -127,6 +127,7 @@ async function buildManifest() {
       notes: prev.notes || '',
       urls: prev.urls,
       sig: prev.sig,
+      ...(prev.windows_setup ? { windows_setup: prev.windows_setup } : {}),
     };
     console.log(`Inherited PC manifest from ${url}: version=${manifest.version}`);
   } else {

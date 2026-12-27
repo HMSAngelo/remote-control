@@ -20,6 +20,11 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    // The top-level legacy Windows entry remains readable by old clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_setup: Option<Box<Manifest>>,
     pub version: String,
     pub sha256: String,
     #[serde(default)]
@@ -181,7 +186,15 @@ fn verify_manifest_with_key(manifest: &Manifest, pubkey_hex: &str) -> Result<()>
     decode_hex(&manifest.sig, &mut sig_bytes).context("invalid manifest signature format")?;
     let sig = Signature::from_bytes(&sig_bytes);
 
-    let msg = canonical_payload(&manifest.version, &manifest.sha256);
+    let msg = match manifest.kind.as_deref() {
+        None => canonical_payload(&manifest.version, &manifest.sha256),
+        Some("windows-setup") => {
+            let version = manifest.version.trim().trim_start_matches('v');
+            let hash = manifest.sha256.trim().to_ascii_lowercase();
+            format!("remote-control-windows-setup-v1\n{version}\n{hash}\n").into_bytes()
+        }
+        Some(_) => bail!("unsupported update artifact type"),
+    };
     pk.verify(&msg, &sig).map_err(|_| anyhow!("manifest signature verification failed"))?;
     Ok(())
 }
@@ -199,11 +212,22 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("HTTP client")
 }
 
+// A Mac controlling Windows also reads latest.json for remote version preflight.
+#[cfg(any(windows, target_os = "macos"))]
+fn url_is_windows_feed(url: &str) -> bool { url.ends_with("/latest.json") }
+
 async fn fetch_manifest(client: &reqwest::Client, url: &str) -> Result<Manifest> {
     let resp = client.get(url).send().await?.error_for_status()?;
     let bytes = resp.bytes().await?;
     let manifest: Manifest = serde_json::from_slice(&bytes).context("parse manifest json")?;
+    #[cfg(any(windows, target_os = "macos"))]
+    if url_is_windows_feed(url) && let Some(setup) = manifest.windows_setup.as_deref() {
+        anyhow::ensure!(setup.kind.as_deref() == Some("windows-setup"), "invalid Windows setup entry");
+        verify_manifest(setup)?;
+        return Ok(setup.clone());
+    }
     verify_manifest(&manifest)?;
+    anyhow::ensure!(manifest.kind.is_none(), "expected legacy binary manifest");
     Ok(manifest)
 }
 
@@ -519,7 +543,7 @@ pub async fn download_and_stage(
 ) -> Result<PathBuf> {
     verify_manifest(manifest)?;
     let _lock = acquire_update_lock()?;
-    let stage = staging_path_for(&manifest.sha256)?;
+    let stage = staging_path_for(&manifest.sha256.trim().to_ascii_lowercase())?;
     if stage.is_file() && file_sha256(&stage)?.eq_ignore_ascii_case(&manifest.sha256) {
         return ready_stage(stage);
     }
@@ -604,7 +628,13 @@ pub fn spawn_apply_for_attempt(
     expected_version: Option<&str>,
     state_dir: Option<&Path>,
     attempt_id: Option<&str>,
+    manifest: &Manifest,
 ) -> Result<()> {
+    #[cfg(windows)]
+    if manifest.kind.as_deref() == Some("windows-setup") {
+        return spawn_setup_worker(stage, service, open_lobby, state_dir, attempt_id, manifest);
+    }
+    let _ = manifest;
     let target = if service {
         crate::install::service_exe().context("read configured service executable")?
     } else {
@@ -630,6 +660,147 @@ pub fn spawn_apply_for_attempt(
     }
     cmd.spawn().with_context(|| format!("launch {}", stage.display()))?;
     Ok(())
+}
+
+#[cfg(windows)]
+const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{7E8E7A2B-4F31-4B62-9C7C-9A0E8B3D2C10}_is1";
+
+#[cfg(windows)]
+#[derive(Args)]
+pub struct ApplySetupArgs {
+    #[arg(long)] stage: PathBuf,
+    #[arg(long)] target: PathBuf,
+    #[arg(long)] pid: u32,
+    #[arg(long)] signed_entry: String,
+    #[arg(long)] service: bool,
+    #[arg(long)] open_lobby: bool,
+    #[arg(long)] state_dir: Option<PathBuf>,
+    #[arg(long)] attempt_id: Option<String>,
+}
+
+#[cfg(windows)]
+fn validate_installed_target(target: &Path) -> Result<()> {
+    use winreg::{RegKey, enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY}};
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(UNINSTALL_KEY, KEY_READ | KEY_WOW64_64KEY)
+        .context("Install Royal Air Force using Setup before enabling installer updates")?;
+    let path: String = key.get_value("Inno Setup: App Path").or_else(|_| key.get_value("InstallLocation"))?;
+    anyhow::ensure!(crate::install::same_file(target, &Path::new(&path).join("remote-control.exe")),
+        "updater target is not the registered Royal Air Force installation");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_setup_worker(stage: &Path, service: bool, open_lobby: bool, state_dir: Option<&Path>,
+                      attempt_id: Option<&str>, manifest: &Manifest) -> Result<()> {
+    verify_manifest(manifest)?;
+    let live = crate::install::live_exe()?;
+    let target = if service { crate::install::service_exe().context("read service executable")? } else { live.clone() };
+    validate_installed_target(&target)?;
+    if attempt_id.is_some() && !is_user_admin() && !crate::install::current_process_is_system() {
+        bail!("Unattended installer updates require the Windows service or an administrator");
+    }
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("installer worker: {e}"))?;
+    let worker = stage.with_file_name(format!("remote-control-worker-{}.new.exe", encode_hex(&nonce)));
+    // Run the worker outside Program Files so Setup can replace the installed image.
+    let mut out = std::fs::OpenOptions::new().create_new(true).write(true).open(&worker)?;
+    io::copy(&mut std::fs::File::open(live)?, &mut out)?;
+    drop(out);
+    let mut cmd = Command::new(&worker);
+    cmd.arg("apply-setup").arg("--stage").arg(stage).arg("--target").arg(&target)
+        .arg("--pid").arg(std::process::id().to_string())
+        .arg("--signed-entry").arg(serde_json::to_string(manifest)?);
+    if service { cmd.arg("--service"); }
+    if open_lobby { cmd.arg("--open-lobby"); }
+    if let Some(dir) = state_dir { cmd.arg("--state-dir").arg(dir); }
+    if let Some(id) = attempt_id { cmd.arg("--attempt-id").arg(id); }
+    cmd.spawn().context("start installer update worker")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn apply_setup(args: ApplySetupArgs) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let manifest: Manifest = serde_json::from_str(&args.signed_entry)?;
+    verify_manifest(&manifest)?;
+    anyhow::ensure!(manifest.kind.as_deref() == Some("windows-setup"), "expected a signed setup entry");
+    anyhow::ensure!(is_newer(&manifest.version, APP_VERSION), "setup is not newer than the current updater");
+    let result: Result<()> = (|| {
+        wait_pid_exit(args.pid, 20_000)?;
+        let _lock = acquire_update_lock()?;
+        validate_installed_target(&args.target)?;
+        let installed = verify_binary_runnable(&args.target, None)?.context("installed version unknown")?;
+        anyhow::ensure!(is_newer(&manifest.version, &installed), "installed version is already {installed}");
+        // Deny writes/deletion while hashing and launching the same file.
+        let _guard = std::fs::OpenOptions::new().read(true).share_mode(1).open(&args.stage)?;
+        anyhow::ensure!(file_sha256(&args.stage)?.eq_ignore_ascii_case(manifest.sha256.trim()), "installer hash mismatch");
+        let dir = args.target.parent().context("missing installation directory")?;
+        let status = launch_setup(&args.stage, dir, args.service, args.attempt_id.is_some())?;
+        anyhow::ensure!(status == 0, "Windows installer exited with code {status}");
+        verify_binary_runnable(&args.target, Some(&manifest.version))?;
+        if args.service {
+            wait_helper_ready(Some(&manifest.version), Duration::from_secs(20))?;
+            let pid = crate::install::service_pid().context("updated service is not running")?;
+            verify_service_healthy(&args.target, pid, &manifest.version, false)?;
+        }
+        Ok(())
+    })();
+    if let Some(dir) = &args.state_dir {
+        let error = result.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default();
+        write_update_result(dir, &manifest.version, args.attempt_id.as_deref(),
+            if result.is_ok() { "ok" } else { "failed" }, &error)?;
+    }
+    if let Err(e) = &result { crate::log!("installer update failed: {e:#}"); }
+    if args.open_lobby && let Err(e) = spawn_lobby_for_current_context(&args.target) {
+        crate::log!("could not reopen lobby after Setup: {e:#}");
+    }
+    result
+}
+
+#[cfg(windows)]
+fn launch_setup(stage: &Path, dir: &Path, service: bool, unattended: bool) -> Result<u32> {
+    use windows::{Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        UI::{Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW}, WindowsAndMessaging::SW_SHOWNORMAL},
+    }, core::{HSTRING, PCWSTR, w}};
+    let folder = dir.as_os_str();
+    // A final backslash immediately before the closing quote escapes it.
+    anyhow::ensure!(!folder.to_string_lossy().ends_with('\\'), "invalid installation directory");
+    if is_user_admin() || crate::install::current_process_is_system() {
+        let mut cmd = Command::new(stage);
+        let mut dest = OsString::from("/DIR=");
+        dest.push(dir);
+        cmd.args(["/RAFUPDATE=1", "/SP-", "/SILENT", "/NORESTART"]).arg(dest);
+        if service { cmd.arg("/RAFRESTARTSERVICE=1"); }
+        if unattended { cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES"]); }
+        return Ok(cmd.status().context("run Windows Setup")?.code().unwrap_or(1) as u32);
+    }
+    let file = HSTRING::from(stage.as_os_str());
+    let mut command = OsString::from("/RAFUPDATE=1 /SP- /SILENT /NORESTART /DIR=\"");
+    command.push(dir);
+    command.push("\"");
+    if service { command.push(" /RAFRESTARTSERVICE=1"); }
+    if unattended { command.push(" /VERYSILENT /SUPPRESSMSGBOXES"); }
+    let params = HSTRING::from(command.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()), lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).context("start Windows Setup (administrator approval may be required)")?;
+        let wait = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1;
+        let status = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        anyhow::ensure!(wait == WAIT_OBJECT_0, "wait for Windows Setup failed");
+        status?;
+        Ok(code)
+    }
 }
 
 #[cfg(not(windows))]
@@ -1382,6 +1553,12 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
             }))?;
 
             let service = service_uses_current_exe();
+            #[cfg(windows)]
+            if manifest.kind.as_deref() == Some("windows-setup") {
+                spawn_setup_worker(&stage, service, false, None, None, &manifest)?;
+                println!("Installer scheduled; the application will close while it runs.");
+                return Ok(());
+            }
             let target = crate::install::live_exe()?;
             println!("Applying update...");
             let mut cmd = Command::new(&stage);
@@ -1432,6 +1609,8 @@ mod tests {
     #[test]
     fn verifies_node_ed25519_signature() {
         let m = Manifest {
+            kind: None,
+            windows_setup: None,
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
             notes: "test".into(),
@@ -1450,8 +1629,37 @@ mod tests {
     }
 
     #[test]
+    fn setup_signature_is_not_a_legacy_binary_signature() {
+        let mut m = Manifest {
+            kind: Some("windows-setup".into()), windows_setup: None,
+            version: "0.3.1".into(), sha256: "0".repeat(64), notes: String::new(),
+            urls: vec!["https://example.com/setup.exe".into()], sig: String::new(),
+        };
+        let key = "782853d213ee2588126a659ea75819af335d1a7c18b247a88b7fc66fde7d8279";
+        // A public test vector, signed for Setup only (not the release key).
+        m.sig = "5fa7830fa968f9349718461404860bc0413d05319f0e0b8b0247073190cf0400283b0c924351383c6c372ad35c68b750de3620b6234e0244d30fe66e01591d09".into();
+        verify_manifest_with_key(&m, key).unwrap();
+        let mut bad = m.clone();
+        bad.kind = None;
+        assert!(verify_manifest_with_key(&bad, key).is_err());
+        bad = m.clone();
+        bad.sha256.replace_range(..1, "1");
+        assert!(verify_manifest_with_key(&bad, key).is_err());
+        let feed = serde_json::json!({
+            "version": "0.2.0", "sha256": "0".repeat(64),
+            "urls": ["https://example.com/old.exe"], "sig": "legacy",
+            "windows_setup": m, "android": {"version": "1.9.7"}
+        });
+        let parsed: Manifest = serde_json::from_value(feed).unwrap();
+        assert_eq!(parsed.version, "0.2.0");
+        verify_manifest_with_key(&parsed.windows_setup.unwrap(), key).unwrap();
+    }
+
+    #[test]
     fn select_newest_manifest_prefers_higher_semver() {
         let mk = |v: &str| Manifest {
+            kind: None,
+            windows_setup: None,
             version: v.into(),
             sha256: "0".repeat(64),
             notes: String::new(),
