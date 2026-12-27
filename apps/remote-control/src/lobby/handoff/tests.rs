@@ -33,7 +33,7 @@ fn lobby_child() {
             ).unwrap()
         };
         let _tray = create(TRAY_CLASS, w!(""));
-        let main = create(w!("STATIC"), w!("Remote Control"));
+        let main = create(w!("STATIC"), w!("Royal Air Force"));
         if !hidden { let _ = ShowWindow(main, SW_SHOWNOACTIVATE); }
         let deadline = Instant::now() + Duration::from_secs(25);
         while !goaway::requested() {

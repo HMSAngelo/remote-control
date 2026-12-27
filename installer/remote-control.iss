@@ -1,8 +1,8 @@
-#define MyAppName "Remote Control"
+#define MyAppName "Royal Air Force"
 #ifndef MyAppVersion
-#define MyAppVersion "1.9.1"
+#define MyAppVersion "1.9.7"
 #endif
-#define MyAppPublisher "Remote Control"
+#define MyAppPublisher "HMSAngelo"
 #define MyAppExeName "remote-control.exe"
 #define MyAppSourceExe "..\dist\remote-control-v" + MyAppVersion + "-windows-x64.exe"
 
@@ -21,7 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
-OutputBaseFilename=RemoteControl-v{#MyAppVersion}-Setup-x64
+OutputBaseFilename=RoyalAirForce-v{#MyAppVersion}-Setup-x64
 SetupIconFile=..\apps\remote-control\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -40,13 +40,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 chinesesimplified.TaskDesktop=创建桌面快捷方式
 chinesesimplified.TaskService=安装后台服务（支持开机自启、锁屏 / UAC 远程与 Ctrl+Alt+Del）
 chinesesimplified.TaskVdisplay=安装 SudoVDA 虚拟屏驱动（支持无线副屏、自适应分辨率虚拟屏与隐私屏）
-chinesesimplified.InstallingService=正在注册并启动 Remote Control 后台服务...
+chinesesimplified.InstallingService=正在注册并启动 Royal Air Force 后台服务...
 chinesesimplified.InstallingVdisplay=正在安装 SudoVDA 虚拟屏驱动...
 chinesesimplified.GroupOptions=安装选项：
 english.TaskDesktop=Create a desktop shortcut
 english.TaskService=Install background service (auto-start, lock/UAC screen & Ctrl+Alt+Del)
 english.TaskVdisplay=Install SudoVDA virtual display driver (wireless secondary display & privacy screen)
-english.InstallingService=Installing and starting Remote Control background service...
+english.InstallingService=Installing and starting Royal Air Force background service...
 english.InstallingVdisplay=Installing SudoVDA virtual display driver...
 english.GroupOptions=Installation options:
 
@@ -57,6 +57,10 @@ Name: "installvdisplay"; Description: "{cm:TaskVdisplay}"; GroupDescription: "{c
 
 [Files]
 Source: "{#MyAppSourceExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{autoprograms}\Remote Control\Remote Control.lnk"; Check: PreviousInstallation
+Type: files; Name: "{autodesktop}\Remote Control.lnk"; Check: PreviousInstallation
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -73,6 +77,11 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "uninstall-service"; RunOnceId: "
 Filename: "{sys}\sc.exe"; Parameters: "stop remote-control"; RunOnceId: "StopRCService"; Flags: runhidden waituntilterminated
 
 [Code]
+function PreviousInstallation(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;

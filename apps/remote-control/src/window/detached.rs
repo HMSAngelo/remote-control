@@ -642,7 +642,7 @@ mod tests {
     fn private_popout_native_wait_window_can_cancel() {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IDCANCEL, IsWindowVisible, PostMessageW, WM_COMMAND};
-        let title = format!("Remote Control private pop-out test {}", std::process::id());
+        let title = format!("Royal Air Force private pop-out test {}", std::process::id());
         preparing_display(&title, |cancelled| {
             let deadline = Instant::now() + Duration::from_secs(5);
             let hwnd = loop {

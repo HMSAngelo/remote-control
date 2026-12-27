@@ -459,81 +459,12 @@ pub(super) fn chrome_side_card(ui: &mut egui::Ui, title: &str, lines: &[(Color32
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A convex polygon filled with a colour that varies with the position
-/// (a gradient), its edge anti-aliased like egui's own fills.
-pub(super) fn chrome_fill_convex(p: &egui::Painter, points: &[Pos2], color_at: impl Fn(Pos2) -> Color32) {
-    let n = points.len();
-    if n < 3 {
-        return;
-    }
-    let area: f32 = (0..n).map(|i| points[i].x * points[(i + 1) % n].y - points[(i + 1) % n].x * points[i].y).sum();
-    let out = if area > 0.0 { -1.0 } else { 1.0 };
-    let feather = 1.0 / p.ctx().pixels_per_point();
-    let mut mesh = egui::Mesh::default();
-    for i in 0..n {
-        let prev = points[(i + n - 1) % n];
-        let cur = points[i];
-        let next = points[(i + 1) % n];
-        let edge_n = |a: Pos2, b: Pos2| {
-            let d = (b - a).normalized();
-            vec2(d.y, -d.x) * out
-        };
-        let n0 = edge_n(prev, cur);
-        let n1 = edge_n(cur, next);
-        let mut nm = (n0 + n1).normalized();
-        let cos = nm.dot(n1).max(0.3);
-        nm /= cos;
-        let c = color_at(cur);
-        mesh.colored_vertex(cur - nm * 0.5 * feather, c);
-        mesh.colored_vertex(cur + nm * 0.5 * feather, Color32::TRANSPARENT);
-    }
-    for i in 1..n as u32 - 1 {
-        mesh.add_triangle(0, 2 * i, 2 * (i + 1));
-    }
-    for i in 0..n as u32 {
-        let j = (i + 1) % n as u32;
-        mesh.add_triangle(2 * i, 2 * i + 1, 2 * j);
-        mesh.add_triangle(2 * j, 2 * i + 1, 2 * j + 1);
-    }
-    p.add(mesh);
-}
-
-/// The app's icon (`appIconSvg` in the demo), 16 points square at `at`.
+/// RAF Type C1, diameters 9:8:4:3 from outside in.
 pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
-    use egui::epaint::{CornerRadiusF32, tessellator::path::rounded_rectangle};
-    let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(at + vec2(x, y), vec2(w, h));
-    let mut pts = Vec::new();
-    let back = r(5.0, 1.0, 10.0, 8.5);
-    rounded_rectangle(&mut pts, back, CornerRadiusF32::same(1.6));
-    let (ba, bb) = (hex(0xb5d2f2), hex(0x7da6d8));
-    chrome_fill_convex(p, &pts, |q| {
-        let t = (((q.x - back.left()) / back.width() + (q.y - back.top()) / back.height()) / 2.0).clamp(0.0, 1.0);
-        ba.lerp_to_gamma(bb, t)
-    });
-    p.rect_filled(r(6.0, 3.5, 8.0, 4.8), 0.7, Color32::from_white_alpha(97));
-
-    let body = r(0.5, 5.0, 11.5, 10.0);
-    pts.clear();
-    rounded_rectangle(&mut pts, body, CornerRadiusF32::same(1.8));
-    let (a, b) = (hex(0x4c76ad), hex(0x2e5180));
-    chrome_fill_convex(p, &pts, |q| {
-        let t = (((q.x - body.left()) / body.width() + (q.y - body.top()) / body.height()) / 2.0).clamp(0.0, 1.0);
-        a.lerp_to_gamma(b, t)
-    });
-    p.rect_filled(r(2.0, 6.1, 2.2, 1.0), 0.5, hex(0x9ec8f7));
-    p.rect_filled(r(1.7, 8.0, 9.1, 5.8), 0.8, hex(0x1f375b).gamma_multiply(0.78));
-
-    // The pixel pointer: outline, white fill, and cool shade pixel.
-    for (x, y, w) in [
-        (10, 8, 1), (10, 9, 2), (10, 10, 1), (12, 10, 1), (10, 11, 1), (13, 11, 1), (10, 12, 1), (15, 12, 1),
-        (10, 13, 1), (12, 13, 1), (14, 13, 2), (10, 14, 2), (13, 14, 1), (15, 14, 1), (14, 15, 2),
-    ] {
-        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, hex(0x1a2f4e));
+    let center = at + egui::vec2(8.0, 8.0);
+    for (d, rgb) in [(9., [250, 189, 49]), (8., [21, 44, 79]), (4., [255, 251, 239]), (3., [184, 50, 43])] {
+        p.circle_filled(center, 8.0 * d / 9.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
     }
-    for (x, y, w) in [(11, 10, 1), (11, 11, 2), (11, 12, 2), (11, 13, 1), (13, 13, 1), (14, 14, 1)] {
-        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, Color32::WHITE);
-    }
-    p.rect_filled(r(13.0, 12.0, 2.0, 1.0), 0.0, hex(0xc6def8));
 }
 
 /// The title bar (`#win .titlebar`): the app's icon and name on the left,
@@ -557,7 +488,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
         p.text(
             pos2(bar.left() + 109.0, bar.center().y),
             Align2::LEFT_CENTER,
-            "Remote Control",
+            "Royal Air Force",
             FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
             pal().text2,
         );
@@ -569,7 +500,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     p.text(
         pos2(bar.left() + 39.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Remote Control",
+        "Royal Air Force",
         FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
         pal().text2,
     );

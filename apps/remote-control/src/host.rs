@@ -699,6 +699,14 @@ async fn stream(
         "session permissions: peer={peer_name} read_only={read_only} allow_privacy={allow_privacy} shared={shared_services}"
     );
 
+    let extend_only = shared_services && vdisp_hello.auto_mode == crate::proto::VDISP_EXTEND_ONLY;
+    let recovering_on_connect = shared_services && privacy.is_recovering();
+    if extend_only && privacy.is_active() && !recovering_on_connect {
+        return refuse_private_start(conn, &mut send, crate::i18n::tr(
+            "请先退出现有隐私屏会话，再连接无线扩展屏",
+            "End the existing privacy session before connecting an extended display",
+        ).into(), allow_privacy, true).await;
+    }
     let active_for_peer = if shared_services {
         let (p, peer) = (privacy.clone(), peer_id.clone());
         let prepared = tokio::task::spawn_blocking(move || p.prepare_primary(&peer, allow_privacy)).await;
@@ -716,7 +724,7 @@ async fn stream(
         vd.on_peer_connected(&peer_id);
     }
     // Read-only and detached clients may echo the saved preference; neither can enable it.
-    let auto_privacy = shared_services && !read_only && vdisp_hello.auto_privacy;
+    let auto_privacy = shared_services && !read_only && !extend_only && !recovering_on_connect && vdisp_hello.auto_privacy;
     if auto_privacy && !allow_privacy {
         let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
         return refuse_private_start(conn, &mut send, reason.into(), false, privacy.is_active()).await;
@@ -732,7 +740,7 @@ async fn stream(
     // Reconcile virtual displays against Windows CCD before privacy screen or initial
     // monitor probe so missing/CCD-inactive persistent displays self-heal and stale
     // ephemeral ghost entries are pruned.
-    if allow_privacy && !needs_private_target && !rdp_active
+    if allow_privacy && !extend_only && !needs_private_target && !rdp_active
         && let Some(vd) = vdisplay.clone()
     {
         match tokio::task::spawn_blocking(move || {
@@ -761,7 +769,7 @@ async fn stream(
     };
     let driver_ready = init_driver_state == DriverState::Installed;
     let supports_vdisplay_memory = allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
-    let want_vdisplay_restore = supports_vdisplay_memory
+    let want_vdisplay_restore = !recovering_on_connect && !extend_only && supports_vdisplay_memory
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
@@ -886,6 +894,28 @@ async fn stream(
         crate::monitors::set_wanted_id(&sh.monitors, Some(target), false);
     }
 
+    // Negotiate this before starting any capture thread. Older tablets still
+    // create their own display using the original mode-5 handshake.
+    #[cfg(windows)]
+    let extension = if extend_only && vdisp_hello.last_display_id == crate::proto::EXTEND_HANDSHAKE {
+        if !allow_privacy || needs_private_target || rdp_active || !driver_ready || vdisplay.is_none() {
+            let reason = crate::i18n::tr("扩展屏需要已配对的可写连接、虚拟屏驱动和本地桌面",
+                "Extend requires a paired writable connection, display driver and local desktop");
+            return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active()).await;
+        }
+        let (vd, p, peer, name, spec) = (vdisplay.clone().unwrap(), privacy.clone(), peer_id.clone(),
+            peer_name.clone(), vdisp_hello.auto_spec);
+        let prepared = tokio::task::spawn_blocking(move || p.create_extension(&vd, &peer, &name, spec)).await?;
+        let display = match prepared {
+            Ok(display) => display,
+            Err(e) => return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, privacy.is_active()).await,
+        };
+        sh.monitors.pin_extension(display.id.clone(), &initial_mons);
+        log!("Extend: pinned {} after {} physical outputs", display.id, initial_mons.iter().filter(|m| !m.is_virtual).count());
+        let _ = wtx.send(Msg::ExtendStatus { id: display.id.clone(), sample_hz: 0 });
+        Some(display)
+    } else { None };
+
     // The capture loop sets the real rate and highest bitrate before the first frame.
     let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone(), sh.output.clone());
     #[cfg(windows)]
@@ -915,6 +945,10 @@ async fn stream(
     let host_wol_mac: Option<[u8; 6]> = None;
     let file_push_supported = cfg!(windows) && shared_services && !read_only;
     let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Msg)>();
+    // A blocked QUIC writer needs only the latest position, not a backlog
+    // of hundreds of stale points. Shapes and other events remain ordered.
+    let (pointer_tx, mut pointer_rx) = tokio::sync::watch::channel((0u64, false, 0u16, 0u16));
+    let use_mailbox = cfg!(windows) && extend_only;
     let _ = send.set_priority(100);
     {
         let (tx, sh) = (tx.clone(), sh.clone());
@@ -923,6 +957,11 @@ async fn stream(
             loop {
                 let mut m = tokio::select! {
                     m = wrx.recv() => match m { Some(m) => m, None => break },
+                    Ok(()) = pointer_rx.changed(), if use_mailbox => {
+                        let (generation, visible, x, y) = *pointer_rx.borrow_and_update();
+                        if !sh.output.permits(generation) { continue; }
+                        Msg::CursorPos { visible, x, y }
+                    }
                     Some((generation, m)) = samples.recv() => {
                         if !sh.output.permits(generation) { continue; }
                         m
@@ -1041,9 +1080,14 @@ async fn stream(
     {
         let (out, sh) = (sampled.clone(), sh.clone());
         let caps = if read_only { 0 } else { hello.caps };
-        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh, caps))?;
+        std::thread::Builder::new().name("cursor".into()).spawn(move || {
+            #[cfg(windows)]
+            cursor::watch(out, sh, caps, extend_only, pointer_tx);
+            #[cfg(not(windows))]
+            cursor::watch(out, sh, caps);
+        })?;
     }
-    let want_windows = shared_services && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
+    let want_windows = shared_services && !extend_only && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     let win_watch = if want_windows {
         // Icons and thumbnails go on their own low-priority stream: a burst of
         // them must not hold up the control stream (pongs, cursor, stats).
@@ -1082,6 +1126,7 @@ async fn stream(
         let (tx, wtx, conn) = (tx.clone(), wtx.clone(), conn.clone());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             while conn.close_reason().is_none() {
                 tick.tick().await;
@@ -1116,6 +1161,7 @@ async fn stream(
         &peer_id,
         &peer_name,
         preferred_spec,
+        extend_only,
         eligible_parent,
         conn,
         allow_privacy,
@@ -1165,6 +1211,23 @@ async fn stream(
     }).await;
     if let Some(task) = restore_task {
         let _ = task.await;
+    }
+    #[cfg(windows)]
+    if let (Some(display), Some(vd)) = (extension, vdisplay.clone()) {
+        let p = privacy.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let id = &display.id;
+            match p.release_extension(&vd, &display, || close_detached_for_display(id)) {
+                Ok(()) => {
+                    let after = crate::monitors::observe_now(&sh.monitors);
+                    let intact = initial_mons.iter().filter(|m| !m.is_virtual)
+                        .all(|m| after.iter().any(|a| !a.is_virtual && a.id == m.id));
+                    log!("Extend: released {id}; original physical retained={intact}, target absent={}",
+                        after.iter().all(|m| &m.id != id));
+                }
+                Err(e) => log!("Extend: release {id}: {e:#}"),
+            }
+        }).await;
     }
     result
 }
@@ -1458,6 +1521,7 @@ async fn control_loop(
     peer_id: &str,
     peer_name: &str,
     preferred_spec: Option<VdisplaySpec>,
+    extend_only: bool,
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
@@ -1468,6 +1532,8 @@ async fn control_loop(
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
     let session_id = conn.stable_id();
+    #[cfg(windows)]
+    let extension_pin = sh.monitors.extension_id();
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
     let touch_output = sh.clone();
@@ -1610,6 +1676,17 @@ async fn control_loop(
             };
             let _ = wtx.send(reply);
             continue;
+        }
+        #[cfg(windows)]
+        if let Some(pin) = &extension_pin {
+            match &msg {
+                Msg::SelectMonitor { .. } | Msg::VirtualDisplayCreate { .. } => continue,
+                Msg::VirtualDisplayClose { id } if id == pin => break Ok(()),
+                Msg::VirtualDisplayClose { .. } => continue,
+                Msg::SetDisplayEdge { monitor_id, .. } | Msg::SetMonitorDpi { monitor_id, .. }
+                    if monitor_id != pin => continue,
+                _ => {}
+            }
         }
         // Queue manual topology changes behind the initial restore snapshot.
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
@@ -1971,6 +2048,10 @@ async fn control_loop(
                         });
                     }
                 }
+            }
+            Msg::SetPrivacyScreen { on: true } if extend_only => {
+                let _ = wtx.send(Msg::PrivacyScreenState { on: false, allowed: false,
+                    error: crate::i18n::tr("无线扩展屏会话不能启用隐私屏", "Extended display sessions cannot enable privacy mode").into() });
             }
             Msg::SetPrivacyScreen { on } if shared_services => {
                 #[cfg(target_os = "macos")]

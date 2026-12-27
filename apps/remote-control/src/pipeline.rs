@@ -88,6 +88,7 @@ pub struct PipeShared {
     pub monitors: crate::monitors::Selection,
     /// The desktop has no display (a laptop with its lid closed): nothing to capture.
     pub no_display: AtomicBool,
+    pub extend_dxgi: AtomicBool,
     /// What the viewer wants the picture to be, and whether that changed
     /// since the capture loop last started.
     pub quality: Mutex<Quality>,
@@ -134,6 +135,7 @@ impl Default for PipeShared {
             display: Mutex::new(RECT::default()),
             monitors: crate::monitors::Selection::default(),
             no_display: AtomicBool::new(false),
+            extend_dxgi: AtomicBool::new(false),
             quality: Mutex::new(Quality::default()),
             quality_changed: AtomicBool::new(false),
             adaptive_mode: AtomicU8::new(crate::proto::ADAPTIVE_BALANCED),
@@ -663,7 +665,9 @@ impl Recovery {
             Backend::Wgc if stalled || io == Some(ErrorKind::BrokenPipe) || e.is::<crate::wgc::Unavailable>()
                 || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG | CLASS_E_CLASSNOTAVAILABLE))
                 || hr == Some(HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0))
-                || hr == Some(HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)) => Some(Backend::Dxgi),
+                || hr == Some(HRESULT::from_win32(ERROR_NOT_SUPPORTED.0))
+                // WGC may reject a fresh monitor handle during virtual output hot-plug.
+                || hr == Some(windows::Win32::Foundation::E_INVALIDARG) => Some(Backend::Dxgi),
             Backend::Dxgi if !exact && (stalled || hr == Some(DXGI_ERROR_UNSUPPORTED)) => Some(Backend::Gdi),
             _ => None,
         }
@@ -740,6 +744,17 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 if lost { cached_gpu = None; }
                 log!("capture: {e:#}; rechecking desktop and output");
                 std::thread::sleep(Duration::from_millis(180));
+                continue;
+            }
+            // Bounded by the same first-picture deadline. Never use desktop-wide
+            // GDI for an extension, even while the virtual adapter is settling.
+            if sh.monitors.extension_id().is_some() && !recovery.restricted
+                && backend.is_some_and(|b| matches!(b, Backend::Dxgi | Backend::Wgc))
+                && !code.is_some_and(Recovery::denied) {
+                let next = if backend == Some(Backend::Dxgi) { Backend::Wgc } else { Backend::Dxgi };
+                log!("Extend: {e:#}; retrying same output with {next}");
+                recovery.retry = Some(next);
+                std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
             if let Some(next) = backend.and_then(|b| recovery.fallback(b, exact, &e)) {
@@ -1360,6 +1375,7 @@ fn run_once(
     } else if composed_flip.is_some() {
         *composed_flip = None;
     }
+    let extension = sh.monitors.extension_id().is_some();
     let backend = if !bound && target_hwnd != 0 && users_desktop {
         if !crate::winlist::is_window_capturable(target_hwnd) {
             if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
@@ -1368,6 +1384,9 @@ fn run_once(
             return Ok(());
         }
         Backend::Window
+    } else if extension && users_desktop && recovery.retry.is_none() {
+        // Duplication can bake the pointer into a dragged window. WGC excludes it.
+        Backend::Wgc
     } else {
         capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted)
     };
@@ -1377,7 +1396,7 @@ fn run_once(
             else { Capture::wgc_window(gpu, target_hwnd) }
         }
         // Bound siblings cannot resolve a GDI name in another process.
-        Backend::Wgc if !bound && desktop.is_some() => Capture::agent(gpu, &output, parked.take(), deadline),
+        Backend::Wgc if (!bound || extension) && desktop.is_some() => Capture::agent(gpu, &output, parked.take(), deadline),
         Backend::Wgc => Capture::wgc(gpu, &output),
         Backend::Dxgi => {
             let key = (desktop.clone(), display_name.clone());
@@ -1388,6 +1407,7 @@ fn run_once(
             return Err(CaptureFailed("Desktop capture not permitted").into()),
         Backend::Gdi => Capture::gdi(&output),
     }.context(backend)?;
+    sh.extend_dxgi.store(extension && backend == Backend::Dxgi, Ordering::Release);
     if backend == Backend::Window
         && let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
         *sh.display.lock().unwrap() = wr;
@@ -1805,6 +1825,12 @@ fn stream(
         };
         match grab {
             Grab::New { present_qpc } => {
+                if !have_image {
+                    sh.monitors.verify_extension_frame(display_name)?;
+                    if let Some(id) = sh.monitors.extension_id() {
+                        log!("Extend: first image verified on {id} ({display_name}, {backend})");
+                    }
+                }
                 pending = Some(present_qpc);
                 have_image = true;
                 pic_dirty = true;
@@ -2695,8 +2721,9 @@ mod tests {
         let not_supported = windows::core::Error::from_hresult(ERROR_NOT_SUPPORTED.to_hresult()).into();
         let no_class = windows::core::Error::from_hresult(CLASS_E_CLASSNOTAVAILABLE).into();
         let unavailable = anyhow::Error::msg(crate::wgc::Unavailable);
+        let invalid_monitor = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG).into();
         let restricted = Recovery { restricted: true, ..Recovery::default() };
-        for e in [&broken, &no_service, &not_supported, &no_class, &unavailable] {
+        for e in [&broken, &no_service, &not_supported, &no_class, &unavailable, &invalid_monitor] {
             assert_eq!(recovery.fallback(Wgc, false, e), Some(Dxgi));
             assert_eq!(recovery.fallback(Wgc, true, e), Some(Dxgi));
             assert_eq!(restricted.fallback(Wgc, false, e), None);

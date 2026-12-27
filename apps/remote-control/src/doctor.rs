@@ -169,7 +169,7 @@ impl DoctorReport {
             Level::Info => "[INFO]",
         };
         out.push_str(&format!(
-            "Remote Control {} — {} ({} ms)\n",
+            "Royal Air Force {} — {} ({} ms)\n",
             crate::release::APP_VERSION,
             tr("网络诊断报告", "Network Diagnostics"),
             self.elapsed_ms
@@ -2081,7 +2081,7 @@ fn build_report(
             let label = sys_brand_label.as_deref().unwrap_or("");
             if is_en() {
                 format!(
-                    "Both System Proxy ({label}) and TUN mode are ON at the same time — simply turn OFF TUN mode and keep System Proxy only. Remote Control bypasses system proxies automatically, so your browser proxy and remote control won't interfere."
+                    "Both System Proxy ({label}) and TUN mode are ON at the same time — simply turn OFF TUN mode and keep System Proxy only. Royal Air Force bypasses system proxies automatically, so your browser proxy and remote control won't interfere."
                 )
             } else {
                 format!(
@@ -2090,14 +2090,14 @@ fn build_report(
             }
         } else if fake_ip.is_some() {
             tr(
-                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 Remote Control 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
-                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude Remote Control and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
+                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 Royal Air Force 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Royal Air Force bypasses system proxies automatically. If you must keep TUN on, exclude Royal Air Force and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
             .into()
         } else {
             tr(
-                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 Remote Control 设为进程直连；若已配好直连且下方检测正常可忽略。",
-                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude Remote Control (ignore this if process bypass is already set and checks below pass).",
+                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 Royal Air Force 设为进程直连；若已配好直连且下方检测正常可忽略。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Royal Air Force bypasses system proxies automatically. If you must keep TUN on, exclude Royal Air Force (ignore this if process bypass is already set and checks below pass).",
             )
             .into()
         };
@@ -2179,7 +2179,7 @@ fn build_report(
             .into(),
             detail: tr(
                 "检测到系统代理已开启，本软件默认直连不走系统代理，无需关闭",
-                "The system proxy is active; Remote Control bypasses it automatically",
+                "The system proxy is active; Royal Air Force bypasses it automatically",
             )
             .into(),
             guidance: String::new(),
@@ -2639,8 +2639,8 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 Remote Control 添加直连规则。",
-                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude Remote Control.",
+                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 Royal Air Force 添加直连规则。",
+                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Royal Air Force bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude Royal Air Force.",
                 )
                 .into(),
                 actions: vec![FixAction::CopyText {
@@ -3419,7 +3419,7 @@ fn build_report(
 
     let mut raw_lines = Vec::new();
     raw_lines.push(format!(
-        "app=Remote Control v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
+        "app=Royal Air Force v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
         crate::release::APP_VERSION
     ));
     raw_lines.push(format!(

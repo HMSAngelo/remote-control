@@ -1431,7 +1431,7 @@ impl App {
             }
             self.toast(Tone::Ok, tr("已复制同一枚文字连接码（未重复生成）", "Copied the exact same text code"));
         } else if act_copy_img {
-            let caption = tr("Remote Control · 扫码连接", "Remote Control · Scan to Connect");
+            let caption = tr("Royal Air Force · 扫码连接", "Royal Air Force · Scan to Connect");
             let img = matrix.to_share_image(caption);
             match crate::clipboard::copy_image(self.hwnd, &img) {
                 Ok(()) => {
@@ -2078,10 +2078,11 @@ impl App {
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
+                    self.b.act(&format!("retry\t{}", d.id));
                     let msg = if is_en() {
-                        format!("\"{}\" is offline. Click it again once it's online.", d.name)
+                        format!("\"{}\" is offline. Retrying now…", d.name)
                     } else {
-                        format!("「{}」离线，上线后点一下就能控制", d.name)
+                        format!("「{}」离线，正在重新连接…", d.name)
                     };
                     self.toast(Tone::Info, msg);
                 }

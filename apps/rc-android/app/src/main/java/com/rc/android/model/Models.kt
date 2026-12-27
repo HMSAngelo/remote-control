@@ -600,6 +600,7 @@ data class RcUiState(
     val extendedDisplayEdge: ExtendedDisplayEdge = ExtendedDisplayEdge.Right,
     val extendedDisplayMode: Boolean = false,
     val extendedDisplayPending: Boolean = false,
+    val extendMeter: ExtendMeter? = null,
     val extendedVirtualId: String? = null,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
@@ -673,6 +674,7 @@ data class RcUiState(
         streamingHdr = false,
         extendedDisplayMode = false,
         extendedDisplayPending = false,
+        extendMeter = null,
         extendedVirtualId = null,
     )
 }

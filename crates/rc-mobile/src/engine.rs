@@ -342,6 +342,17 @@ struct FileTransferJson<'a> {
 }
 
 /// Parses a MAC address (`AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, or `AABBCCDDEEFF`).
+fn connection_auto_privacy(saved: bool, extended_display: bool) -> bool {
+    saved && !extended_display
+}
+
+#[test]
+fn extended_display_suppresses_saved_privacy_only_for_that_connection() {
+    assert!(!connection_auto_privacy(true, true));
+    assert!(connection_auto_privacy(true, false));
+    assert!(!connection_auto_privacy(false, false));
+}
+
 pub fn parse_wol_mac(raw: &str) -> Result<[u8; 6]> {
     let trimmed = raw.trim();
     let hex_only: String = trimmed
@@ -426,6 +437,12 @@ impl Callback for EngineSessionCallback {
     }
     fn on_file_transfer(&self, t: u64, transfer_json: &str) {
         self.upstream.on_file_transfer(t, transfer_json);
+    }
+    fn on_video_timing(&self, t: u64, host: i32, encode: i32) {
+        self.upstream.on_video_timing(t, host, encode);
+    }
+    fn on_extend_status(&self, t: u64, id: &str, hz: i32) {
+        self.upstream.on_extend_status(t, id, hz);
     }
     fn on_host_wol_mac(&self, t: u64, mac: &str) {
         if let Ok(parsed) = parse_wol_mac(mac) {
@@ -1244,6 +1261,16 @@ impl Engine {
         session_token: u64,
         display_override: Option<String>,
     ) -> Result<()> {
+        self.connect_with_display_options(id_hex, fit_w, fit_h, fps, relay_only, screen_w,
+            screen_h, screen_hz, watch_windows, session_token, display_override, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_display_options(
+        &self, id_hex: &str, fit_w: u16, fit_h: u16, fps: u8, relay_only: bool,
+        screen_w: u16, screen_h: u16, screen_hz: u16, watch_windows: u8, session_token: u64,
+        display_override: Option<String>, extended_display: bool,
+    ) -> Result<()> {
         let target: EndpointId = id_hex
             .trim()
             .parse()
@@ -1324,8 +1351,11 @@ impl Engine {
         let target_active = target_str;
         let inner_mon = self.inner.clone();
         let inner_vd_err = self.inner.clone();
+        // Per paired PC, independent of the transient virtual display GUID.
+        const TABLET_SCALE: &str = "@extended-display-dpi";
         let vdisplay = VdisplayHook {
             save_monitor_dpi: Arc::new(move |id, dpi| {
+                let id = if extended_display { TABLET_SCALE } else { id };
                 {
                     let mut sess_dpi = inner_dpi.session_monitor_dpi.lock().unwrap();
                     if inner_dpi.session_gen.load(Ordering::SeqCst) != generation { return; }
@@ -1365,7 +1395,14 @@ impl Engine {
             }),
             build_hello: Arc::new(move || {
                 let pref = current_vdisplay_pref(&inner_hello, &inner_hello.store.lock().unwrap(), &target_hello);
-                let auto_mode = if !pref.has_auto {
+                let mut auto_spec = auto_spec;
+                if extended_display && pref.remember_monitor_dpi
+                    && let Some(&scale) = pref.monitor_dpi.get(TABLET_SCALE) {
+                    auto_spec.dpi_percent = scale;
+                }
+                let auto_mode = if extended_display {
+                    rc_proto::proto::VDISP_EXTEND_ONLY
+                } else if !pref.has_auto {
                     0
                 } else if pref.auto_mode {
                     1
@@ -1381,12 +1418,14 @@ impl Engine {
                         hz: pref.custom_hz,
                         dpi_percent: 100,
                     },
-                    last_display_id: pref.last_display_id,
+                    last_display_id: if extended_display { rc_proto::proto::EXTEND_HANDSHAKE.into() } else { pref.last_display_id },
                     read_only: false,
-                    auto_privacy: pref.auto_privacy,
+                    auto_privacy: connection_auto_privacy(pref.auto_privacy, extended_display),
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
+                // A temporary tablet must not overwrite the normal connection's monitor.
+                if extended_display { return; }
                 let revision = {
                     let session = inner_active.session.lock().unwrap();
                     if !session.as_ref().is_some_and(|s| s.generation == generation && s.can_commit_display()) {
@@ -1404,6 +1443,11 @@ impl Engine {
             on_monitors: Arc::new(move |list| {
                 apply_vdisplay_monitors(&inner_mon, session_token, list);
                 let pref = inner_mon.store.lock().unwrap().vdisplay_pref(&target_mon);
+                if extended_display {
+                    return list.iter().filter(|m| m.is_virtual && pref.remember_monitor_dpi)
+                        .filter_map(|m| pref.monitor_dpi.get(TABLET_SCALE).or_else(|| pref.monitor_dpi.get(&m.id))
+                            .map(|&scale| (m.id.clone(), scale))).collect();
+                }
                 if pref.remember_monitor_dpi {
                     pref.monitor_dpi
                 } else {

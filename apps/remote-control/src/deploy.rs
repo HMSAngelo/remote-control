@@ -237,7 +237,7 @@ fn quote(s: &str) -> String {
 /// Renders a clean, human-readable `deploy.toml` file for batch provisioning.
 pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     let mut out = String::new();
-    out.push_str("# Remote Control batch deployment config (manual-only updates)\n");
+    out.push_str("# Royal Air Force batch deployment config (manual-only updates)\n");
     out.push_str("# Place next to remote-control.exe or run: remote-control.exe deploy --config deploy.toml\n\n");
     if let Some(name) = &cfg.name
         && !name.is_empty()

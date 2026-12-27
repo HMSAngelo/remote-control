@@ -78,6 +78,9 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,6 +122,23 @@ internal fun FullscreenCursorOverlay(
     val showCursor = showLocalCursor || showHostCursor
     val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
     if (!showCursor || !hasContainer) return
+    // Consume only the latest host sample on each Compose display frame. This
+    // decouples cursor placement from video frames and coalesces network bursts.
+    // The ordinary remote-control overlay continues to read hostCursor directly.
+    val framePaced = state.extendedDisplayMode && state.extendedVirtualId != null && hostCursorVisible
+    val displayedHostCursor = if (framePaced) {
+        val sample = remember(hostCursor, state.extendedVirtualId) { mutableStateOf(hostCursor.value) }
+        LaunchedEffect(hostCursor, state.extendedVirtualId) {
+            // Suspend while idle. Conflate bursts instead of waking for every
+            // intermediate point or running a permanent 120 Hz idle coroutine.
+            snapshotFlow { hostCursor.value }.conflate().collect {
+                if (sample.value != hostCursor.value) {
+                    withFrameNanos { sample.value = hostCursor.value }
+                }
+            }
+        }
+        sample
+    } else hostCursor
     val density = LocalDensity.current
     val glyph = state.cursorGlyphs[state.currentCursorId]
     // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
@@ -156,8 +176,12 @@ internal fun FullscreenCursorOverlay(
             contentScale = ContentScale.FillBounds,
             filterQuality = FilterQuality.Medium,
             modifier = Modifier
+                .then(if (framePaced) Modifier.drawWithContent {
+                    drawContent()
+                    state.extendMeter?.draw(displayedHostCursor.value)
+                } else Modifier)
                 .offset {
-                    val hc = hostCursor.value
+                    val hc = displayedHostCursor.value
                     val curX = if (hc.visible) hc.normX else cursorNormX()
                     val curY = if (hc.visible) hc.normY else cursorNormY()
                     val pos = liveStreamToScreen(curX, curY)
@@ -178,10 +202,11 @@ internal fun FullscreenCursorOverlay(
     } else {
         val arrowPath = remember { Path() }
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val hc = hostCursor.value
+            val hc = displayedHostCursor.value
             val curX = if (hc.visible) hc.normX else cursorNormX()
             val curY = if (hc.visible) hc.normY else cursorNormY()
             val pos = liveStreamToScreen(curX, curY) ?: return@Canvas
+            if (framePaced) state.extendMeter?.draw(hc)
             // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
             // (path height is 1.12 × s).
             val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
@@ -294,6 +319,7 @@ internal fun FullscreenTapRippleOverlay(
  */
 @Composable
 internal fun StatsHudBadge(
+    meter: com.rc.android.model.ExtendMeter? = null,
     liveStats: State<LiveStats>,
     streamMeta: StreamMeta = StreamMeta(),
     hdrActive: Boolean = false,
@@ -401,6 +427,32 @@ internal fun StatsHudBadge(
                     ),
                     maxLines = 1,
                 )
+            }
+            if (meter != null) {
+                val view = androidx.compose.ui.platform.LocalView.current
+                var videoRates by remember(meter) { mutableStateOf("") }
+                var rates by remember(meter) { mutableStateOf("") }
+                LaunchedEffect(meter, view, s.isEn) {
+                    var previous = meter.snapshot()
+                    while (isActive) {
+                        delay(1000)
+                        val now = meter.snapshot()
+                        val (assembled, decoded) = now.videoRatesSince(previous)
+                        val timing = meter.videoP95?.let { (host, enc) ->
+                            java.lang.String.format(java.util.Locale.US, "%.1f/%.1f", host / 1000f, enc / 1000f)
+                        } ?: "–"
+                        videoRates = if (s.isEn) "Host/enc P95 $timing ms · rx $assembled · dec $decoded FPS"
+                            else "主机/编码 P95 $timing ms · 组帧 $assembled · 解码 $decoded FPS"
+                        val (rx, draw) = now.ratesSince(previous)
+                        previous = now
+                        val screen = view.display?.refreshRate?.roundToInt()?.toString() ?: "–"
+                        val host = meter.hostHz.takeIf { it > 0 }?.toString() ?: "–"
+                        rates = if (s.isEn) "Cursor · poll $host · rx $rx · draw $draw · panel $screen Hz"
+                            else "光标 · 采样 $host · 接收 $rx · 绘制 $draw · 屏幕 $screen Hz"
+                    }
+                }
+                if (videoRates.isNotEmpty()) Text(videoRates, color = Color(0xFFD0DAEE), fontSize = 10.sp)
+                if (rates.isNotEmpty()) Text(rates, color = Color(0xFFE6C77C), fontSize = 10.sp)
             }
             if (line2.isNotEmpty()) {
                 Text(

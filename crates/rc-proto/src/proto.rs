@@ -115,6 +115,12 @@ pub const CAN_LOCK_KEYS: u8 = 64;
 /// Viewer accepts a snapshot and acknowledgements for its own temporary displays.
 pub const CAN_VDISPLAY_MEMORY: u8 = 128;
 pub const MAX_REMEMBERED_VDISPLAYS: usize = 4;
+/// Dedicated extended-display session: no automatic privacy or saved display restore.
+/// Carried in the existing VdisplayHello.auto_mode byte.
+pub const VDISP_EXTEND_ONLY: u8 = 5;
+/// Reserved non-display ID: older hosts still see mode 5 (no auto privacy)
+/// and ignore the unmatched ID. Only opted-in peers understand message 102.
+pub const EXTEND_HANDSHAKE: &str = "@extend/first-frame/1";
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
@@ -685,6 +691,8 @@ pub enum Msg {
     SetMonitorDpi { monitor_id: String, dpi_percent: u16 },
     /// Viewer -> host: reposition extended display `monitor_id` relative to the primary display (`DISPLAY_EDGE_*`).
     SetDisplayEdge { monitor_id: String, edge: u8 },
+    /// Host-created temporary display and measured cursor position polls/s.
+    ExtendStatus { id: String, sample_hz: u16 },
     VdisplayMemory(VdisplayMemoryEvent),
     /// Host -> viewer: why there is no picture now, or what did not work
     /// (`HINT_*`); `HINT_NONE` when the picture is back.
@@ -1134,6 +1142,7 @@ impl Msg {
             Msg::VirtualDisplayError { .. } => 81,
             Msg::VdisplayMemory(_) => 94,
             Msg::SetMonitorDpi { .. } => 95,
+            Msg::ExtendStatus { .. } => 102,
             Msg::SetDisplayEdge { .. } => 97,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
@@ -1374,6 +1383,7 @@ impl Msg {
             Msg::SetMonitorDpi { monitor_id, dpi_percent } => {
                 w.str(monitor_id).u16(*dpi_percent);
             }
+            Msg::ExtendStatus { id, sample_hz } => { w.str(id).u16(*sample_hz); }
             Msg::SetDisplayEdge { monitor_id, edge } => {
                 w.str(monitor_id).u8(*edge);
             }
@@ -1671,6 +1681,7 @@ impl Msg {
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
+            102 => Msg::ExtendStatus { id: r.str()?, sample_hz: r.u16()? },
             97 => Msg::SetDisplayEdge { monitor_id: r.str()?, edge: r.u8()? },
             94 => Msg::VdisplayMemory(match r.u8()? {
                 0 => {
@@ -1825,6 +1836,7 @@ mod tests {
             Msg::CursorUse { id: 3 },
             Msg::CursorHidden,
             Msg::CursorMeta { kind: 2 },
+            Msg::ExtendStatus { id: "tablet".into(), sample_hz: 193 },
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::RelativeMouse { active: true },

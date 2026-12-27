@@ -79,9 +79,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rc.android.input.HapticRole
-import com.rc.android.input.HapticStyle
-import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.model.RcUiState
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.delay
@@ -310,13 +307,6 @@ internal fun FullscreenCapsuleOverlay(
         capDragPos = startTopLeft
         capDragging = true
         capSnapEdge = null
-        VirtualGamepadHaptics.playKeyHaptic(
-            context = context,
-            role = HapticRole.SHOULDER,
-            strength = 0.7f,
-            style = HapticStyle.CRISP,
-            preview = true,
-        )
     }
 
     fun updateCapDrag(fingerRoot: Offset) {
@@ -621,13 +611,6 @@ internal fun FullscreenCapsuleOverlay(
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         onUndimCapsule()
-                        VirtualGamepadHaptics.playKeyHaptic(
-                            context = context,
-                            role = HapticRole.SHOULDER,
-                            strength = 0.45f,
-                            style = HapticStyle.CRISP,
-                            preview = true,
-                        )
                         while (true) {
                             val ev = awaitPointerEvent()
                             ev.changes.forEach { it.consume() }

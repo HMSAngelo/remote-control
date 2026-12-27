@@ -223,8 +223,14 @@ fun DevicesScreen(
                             .padding(start = 20.dp, end = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        androidx.compose.foundation.Image(
+                            painter = androidx.compose.ui.res.painterResource(com.rc.android.R.drawable.raf_roundel),
+                            contentDescription = null,
+                            modifier = Modifier.size(26.dp),
+                        )
+                        Spacer(Modifier.width(9.dp))
                         Text(
-                            text = "Remote Control",
+                            text = "Royal Air Force",
                             color = c.label,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
@@ -1270,7 +1276,7 @@ private fun DeviceRow(
                     }
                     if (device.isOnline && device.form != "phone" && device.form != "tablet") {
                         RowPillButton(
-                            label = if (s.isEn) "Extend" else "副屏",
+                            label = if (s.isEn) "Extend" else "扩展屏",
                             fg = c.accent,
                             bg = c.bgField,
                             onClick = onExtendDisplay,

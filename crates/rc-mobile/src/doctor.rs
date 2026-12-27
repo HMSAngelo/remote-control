@@ -723,7 +723,7 @@ fn format_plain_text(
     } else {
         env.app_version.as_str()
     };
-    out.push_str(&format!("Remote Control Android 网络检测报告 (v{ver})\n"));
+    out.push_str(&format!("Royal Air Force Android 网络检测报告 (v{ver})\n"));
     if !env.device_model.is_empty() || !env.android_version.is_empty() {
         out.push_str(&format!(
             "设备: {} · Android {}\n",
@@ -744,7 +744,7 @@ fn format_plain_text(
     }
     out.push_str("\n--- AI 诊断上下文（直接复制发给 AI 即可精准定位） ---\n");
     out.push_str(&format!(
-        "app=Remote Control Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
+        "app=Royal Air Force Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
     ));
     out.push_str(&format!(
         "network=transport:{} has_internet:{} vpn:{} vpn_default_route:{:?} local_v4:[{}] local_v6:[{}]\n",

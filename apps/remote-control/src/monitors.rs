@@ -46,7 +46,53 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub struct Selection(Mutex<State>, bool);
 
+#[derive(Clone)]
+struct Extension {
+    id: String,
+    physical: Vec<String>,
+}
+
+impl Extension {
+    fn index(&self, list: &[MonitorDesc]) -> Result<usize, DisplayUnavailable> {
+        let i = pinned_index(list, &self.id)?;
+        let target = &list[i];
+        if !target.is_virtual || target.kind != crate::proto::VDISP_KIND_TEMP ||
+            list.iter().filter(|m| m.id == self.id).count() != 1 ||
+            self.physical.iter().any(|id| !list.iter().any(|m| !m.is_virtual && &m.id == id)) {
+            return Err(DisplayUnavailable);
+        }
+        Ok(i)
+    }
+}
+
 impl Selection {
+    pub fn pin_extension(&self, id: String, before: &[MonitorDesc]) {
+        let mut s = self.0.lock().unwrap();
+        let physical = before.iter().filter(|m| !m.is_virtual).map(|m| m.id.clone()).collect();
+        s.wanted_id = Some(id.clone());
+        s.extension = Some(Extension { id, physical });
+        s.switch = true;
+    }
+
+    pub fn extension_id(&self) -> Option<String> {
+        self.0.lock().unwrap().extension.as_ref().map(|pin| pin.id.clone())
+    }
+
+    /// Verify a fresh enumeration on the first actual image, not merely
+    /// when the device opens. The driver can renumber outputs during attach.
+    pub fn verify_extension_frame(&self, name: &str) -> Result<(), DisplayUnavailable> {
+        let Some(pin) = self.0.lock().unwrap().extension.clone() else { return Ok(()) };
+        let list = observe_now(self);
+        let i = pin.index(&list)?;
+        if !list[i].name.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
+        // Baseline retention is an attach invariant, not a permanent ban on
+        // unplugging a real monitor later. The virtual ID stays pinned.
+        if let Some(active) = self.0.lock().unwrap().extension.as_mut() {
+            active.physical.clear();
+        }
+        Ok(())
+    }
+
     pub fn detached(id: String) -> Self {
         Self(
             Mutex::new(State {
@@ -108,7 +154,7 @@ impl Selection {
 
     pub fn needs_output_bound_capture(&self) -> bool {
         let s = self.0.lock().unwrap();
-        s.guarded_primary || s.sibling.as_ref().is_some_and(|pin| pin.guarded)
+        s.extension.is_some() || s.guarded_primary || s.sibling.as_ref().is_some_and(|pin| pin.guarded)
     }
 
     /// Both pins move or neither does. Use the same lock order as restore_privacy:
@@ -249,6 +295,8 @@ struct SiblingPin {
 #[derive(Default)]
 struct State {
     /// Display ID (or GDI name) the viewer asked for; None uses default priority.
+    /// Independent of privacy: physical outputs stay attached, never selected.
+    extension: Option<Extension>,
     wanted_id: Option<String>,
     /// Set by the privacy controller, independent of ordinary viewer selections.
     private_id: Option<String>,
@@ -489,7 +537,7 @@ pub fn set_vdisplay_manager(sel: &Selection, mgr: Option<VirtualDisplayManager>)
 
 pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) {
     let mut s = sel.0.lock().unwrap();
-    if s.private_id.is_some() { return; }
+    if s.private_id.is_some() || s.extension.is_some() { return; }
     s.wanted_id = id;
     if trigger_switch {
         s.switch = true;
@@ -548,6 +596,7 @@ fn apply_refreshed_list(sel: &Selection, paths: &[ActivePath], list: Vec<Monitor
     s.checked = Some(Instant::now());
     let selected = match s.private_id.as_deref() {
         Some(id) => private_index(&s.list, id).ok().map(|i| (i, false)),
+        None if s.extension.is_some() => s.extension.as_ref().and_then(|pin| pin.index(&s.list).ok()).map(|i| (i, false)),
         None => choose(&s.list, s.wanted_id.as_deref(), paths),
     };
     if let Some((idx, gone)) = selected {
@@ -562,7 +611,7 @@ fn apply_refreshed_list(sel: &Selection, paths: &[ActivePath], list: Vec<Monitor
         }
         s.current = idx;
     } else {
-        if !sel.1 {
+        if !sel.1 && s.extension.is_none() {
             s.wanted_id = None;
         }
         s.current = 0;
@@ -585,6 +634,8 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     let private_id = s.private_id.clone();
     let selected = if let Some(id) = &private_id {
         Some((private_index(&list, id)?, false))
+    } else if let Some(pin) = &s.extension {
+        Some((pin.index(&list)?, false))
     } else if sel.1 {
         Some((pinned_index(&list, s.wanted_id.as_deref().unwrap_or(""))?, false))
     } else {
@@ -643,7 +694,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
             .EnumAdapters1(f.adapter)
             .context("display adapter went away")?;
         let output = adapter.EnumOutputs(f.output).context("display went away")?;
-        if sel.is_detached() || private_id.is_some() {
+        if sel.is_detached() || private_id.is_some() || s.extension.is_some() {
             // Adapter/output indices can change between the two enumerations.
             let desc = output.GetDesc()?;
             if !desc.AttachedToDesktop.as_bool() || desc.Monitor != f.monitor ||
@@ -779,6 +830,9 @@ pub fn select(sel: &Selection, index: u8) -> Result<bool> {
         );
     }
     let target = s.list[i].clone();
+    if let Some(pin) = &s.extension && pin.index(&s.list)? != i {
+        return Err(DisplayUnavailable.into());
+    }
     if s.private_id.as_ref().is_some_and(|id| *id != target.id || !target.is_virtual) {
         return Err(DisplayUnavailable.into());
     }
@@ -820,7 +874,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
     }
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
     if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
-    let Ok((found, _)) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
+    let Ok((found, _)) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() || sel.extension_id().is_some() };
     let s = sel.0.lock().unwrap();
     let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
     if changed {
@@ -857,6 +911,33 @@ mod tests {
         assert!(change_physical_dpi(&file, "screen", 200, 0, |_| bail!("disconnected")).is_err());
         change_physical_dpi(&file, "screen", 200, 0, |target| { assert_eq!(target, 125); Ok(()) }).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn extend_two_physical_displays_never_substitutes_another_output() {
+        let sel = Selection::default();
+        let original = vec![mon("left", 0, true), mon("right", 1920, false)];
+        sel.pin_extension("tablet".into(), &original);
+        let mut three = original.clone();
+        let mut tab = mon("tablet", 3840, false);
+        tab.id = "tablet".into();
+        tab.is_virtual = true;
+        tab.kind = crate::proto::VDISP_KIND_TEMP;
+        three.push(tab);
+        let pin = sel.0.lock().unwrap().extension.clone().unwrap();
+        assert_eq!(pin.index(&three).unwrap(), 2);
+        apply_refreshed_list(&sel, &[], three.clone());
+        assert!(select(&sel, 0).is_err());
+        assert!(select(&sel, 1).is_err());
+        assert!(sel.needs_output_bound_capture());
+        assert!(pin.index(&three[1..]).is_err());
+        three[2].id = "unrelated".into();
+        assert!(pin.index(&three).is_err());
+        three.pop();
+        apply_refreshed_list(&sel, &[], three.clone());
+        assert!(pin.index(&three).is_err());
+        assert_eq!(three, original);
+        assert_eq!(sel.active_id().as_deref(), Some("tablet"));
     }
 
     fn mon(name: &str, x: i32, primary: bool) -> MonitorDesc {

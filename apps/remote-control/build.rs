@@ -45,6 +45,8 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     // Id 1: the windows load it by this id (theme::icon).
     res.set_icon_with_id("assets/icon.ico", "1");
+    res.set("ProductName", "Royal Air Force");
+    res.set("FileDescription", "Royal Air Force");
     res.set("ProductVersion", &version);
     res.set("FileVersion", &version);
     res.compile().expect("compiling the icon resource");

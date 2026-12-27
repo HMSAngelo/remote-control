@@ -771,7 +771,7 @@ private fun AboutRow(
                 ),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(text = "Remote Control v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(text = "Royal Air Force v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text(
                 text = desc,
                 color = if (phase is UpdatePhase.Failed) c.redText else c.label2,

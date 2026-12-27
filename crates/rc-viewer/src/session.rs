@@ -85,6 +85,8 @@ pub trait Callback: Send + Sync + 'static {
     /// Progress or completion event for an active mobile <-> PC file transfer.
     fn on_file_transfer(&self, _session_token: u64, _transfer_json: &str) {}
     /// Host primary physical MAC address reported via `Msg::Info` (v1.9+) for Wake-on-LAN auto-save.
+    fn on_video_timing(&self, _token: u64, _host_us: i32, _encode_us: i32) {}
+    fn on_extend_status(&self, _token: u64, _id: &str, _hz: i32) {}
     fn on_host_wol_mac(&self, _session_token: u64, _mac: &str) {}
     /// `codec`: 0 = H.264, 1 = HEVC, 2 = AV1
     fn on_video_frame(
@@ -1397,6 +1399,7 @@ async fn run_session(
     let mut touch_supported = false;
     let mut stream_ext_supported = false;
     let mut codec_pref_supported = false;
+    let mut extend_pin = None;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1662,6 +1665,10 @@ async fn run_session(
                         cb.on_session_state(token, "connected", "");
                     }
                 }
+                Msg::ExtendStatus { id, sample_hz } => {
+                    if sample_hz == 0 { extend_pin = Some(id.clone()); }
+                    cb.on_extend_status(token, &id, i32::from(sample_hz));
+                }
                 Msg::Monitors { list, current } => {
                     let active = list.get(current as usize).map(|m| m.id.as_str()).filter(|id| !id.is_empty());
                     let (awaiting_display, display_failed) = {
@@ -1686,7 +1693,8 @@ async fn run_session(
                         let steps = dpi_steps(m);
                         if m.id.is_empty() || steps.is_empty() { continue; }
                         dpi_ranges.insert(m.id.clone(), steps);
-                        if seen_dpi.insert(m.id.clone())
+                        if extend_pin.as_ref().is_none_or(|pin| pin == &m.id && m.is_virtual)
+                            && seen_dpi.insert(m.id.clone())
                             && let Some(&dpi) = remembered_dpi.get(&m.id)
                             && dpi != m.dpi_percent && steps.contains(&dpi)
                         {
@@ -1754,6 +1762,8 @@ async fn run_session(
                     }
                 }
                 Msg::Stats(s) => {
+                    cb.on_video_timing(token, s.host_p95_us.min(i32::MAX as u32) as i32,
+                        s.encode_p95_us.min(i32::MAX as u32) as i32);
                     let (kind, rtt_ms) = selected_path(&conn);
                     let host_rtt = if s.path_rtt_us > 0 {
                         (s.path_rtt_us / 1000) as i32
@@ -1905,6 +1915,7 @@ async fn run_session(
         gamepad_dgram_supported.store(false, Ordering::Release);
         *conn_slot.lock().unwrap() = Some(conn.clone());
         *ep_slot.lock().unwrap() = line.own_ep();
+        extend_pin = None;
         seen_dpi.clear();
         dpi_ranges.clear();
         fast_rtt.reset();

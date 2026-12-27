@@ -227,6 +227,22 @@ async fn dial_saved_port(
     current().then_some(conn)
 }
 
+fn greeting_retry_route(missed: u32, round: u32, count: usize) -> Option<usize> {
+    if round != 0 || count == 0 || missed % 2 == 0 { return None; }
+    Some((1 + missed as usize / 2) % count)
+}
+
+#[test]
+fn greeting_retry_rotates_and_never_traps_a_peer_on_one_route() {
+    assert_eq!(greeting_retry_route(0, 0, 3), None);
+    assert_eq!(greeting_retry_route(1, 0, 3), Some(1));
+    assert_eq!(greeting_retry_route(1, 1, 3), None);
+    assert_eq!(greeting_retry_route(2, 0, 3), None);
+    assert_eq!(greeting_retry_route(3, 0, 3), Some(2));
+    assert_eq!(greeting_retry_route(5, 0, 3), Some(0));
+    assert_eq!(greeting_retry_route(1, 0, 0), None);
+}
+
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
 /// The first try is `delay` from now, or sooner when woken.
 async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Duration) {
@@ -234,6 +250,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         let _ = tokio::time::timeout(delay, wake.notified()).await;
     }
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
+    let mut missed_hello = 0u32;
     let mut round = 0u32;
     let mut last_refresh = None;
     loop {
@@ -254,7 +271,17 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 sh.changed();
                 return;
             }
-            let (addrs, relays) = sh.dial_plan(&st, &id, round);
+            let (mut addrs, mut relays) = sh.dial_plan(&st, &id, round.saturating_add(missed_hello));
+            if missed_hello > 0 && !relays.is_empty() && st.store.get(&id).is_some() {
+                // Transport addresses are a set: changing insertion order
+                // alone cannot force another route. Try a single alternative,
+                // then restore all addresses even if that dial fails.
+                if let Some(index) = greeting_retry_route(missed_hello, round, relays.len()) {
+                    let route = relays.swap_remove(index);
+                    relays = vec![route];
+                    addrs.clear();
+                }
+            }
             let lan_fallback = if relays.is_empty() {
                 st.peers
                     .get(&id)
@@ -396,7 +423,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         };
         round = 0;
         sh.track(&conn);
-        let refused = talk(&sh, id, &conn, &wake).await;
+        let refused = talk(&sh, id, &conn, &wake, &mut missed_hello).await;
         let gone = departed(&conn);
         let forgotten = !sh.wanted(&sh.st.lock().unwrap(), &id);
         conn.close(0u32.into(), if forgotten { b"forgotten" } else { b"bye" });
@@ -455,7 +482,7 @@ async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
-async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify, missed: &mut u32) -> bool {
     let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
@@ -492,9 +519,16 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
         } else if probe {
             meet::ask_within(conn, &hi, RIVAL_ASK_WAIT).await
         } else {
-            meet::ask(conn, &hi).await
+            // A QUIC handshake alone does not prove that the peer answered.
+            let retry = *missed > 0;
+            tokio::time::timeout(Duration::from_secs(if retry { 13 } else { 6 }), async {
+                if retry { meet::ask_within(conn, &hi, Duration::from_secs(12)).await }
+                else { meet::ask(conn, &hi).await }
+            }).await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("device greeting timed out")))
         };
         if reply.is_ok() {
+            *missed = 0;
             answered = Some(Instant::now());
         }
         match reply {
@@ -554,6 +588,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                 }
                 let mut st = sh.st.lock().unwrap();
                 let rival = sh.rival(&id, conn);
+                if rival.is_none() && regular_hi { *missed = missed.saturating_add(1); }
                 match (rival, st.peers.get_mut(&id)) {
                     (Some(r), Some(p)) => {
                         log!("hello to {}: {e:#}; its newer connection shows it", id.fmt_short());

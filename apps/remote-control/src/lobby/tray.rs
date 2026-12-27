@@ -104,7 +104,7 @@ pub fn hide() {
         };
         copy(
             &mut nid.szInfoTitle,
-            crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
+            crate::i18n::tr("Royal Air Force 还在运行", "Royal Air Force is still running"),
         );
         copy(
             &mut nid.szInfo,
@@ -166,7 +166,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(icon.0);
         }
     }
-    let tip: Vec<u16> = "Remote Control".encode_utf16().collect();
+    let tip: Vec<u16> = "Royal Air Force".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }

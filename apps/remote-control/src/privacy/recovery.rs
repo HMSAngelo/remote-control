@@ -177,6 +177,32 @@ impl PrivacyController {
             // Startup recovery (!reconnect) may also restore partial physical wake-ups or crash-leftover temp displays
             // as long as no unknown output is active.
             let may_restore = !reconnect && !live.is_empty() && live.iter().all(|id| want.contains(id));
+            // A stale privacy journal must not strand a trusted reconnect after the
+            // physical desktop already returned in a different usable display mode.
+            // This path never applies CCD settings or adopts a virtual-only desktop.
+            let physical_path = |p: &DISPLAYCONFIG_PATH_INFO| {
+                !path_is_virtual(p, &managed) && !is_headless_placeholder_path(p)
+                    && !matches!(p.targetInfo.outputTechnology,
+                        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED)
+            };
+            if reconnect && !ready && can_keep_visible_layout(
+                !before.is_empty() && before.iter().all(physical_path),
+                temp.is_some(), complete(&before, &before_modes),
+            ) {
+                self.lock_for_recovery(lock_first)?;
+                let settled = settle_saved_layout(|| query_active_config().ok().map(|(p, q)| {
+                    p.len() == before.len() && p.iter().all(physical_path)
+                        && same_saved_layout_with_managed(&before, &before_modes, &p, &q, &managed)
+                }), || {}, || thread::sleep(Duration::from_millis(250)));
+                if !settled { bail!("当前实体屏布局尚未稳定 / Current physical display layout did not stabilize"); }
+                log!("privacy: trusted reconnect retained current physical layout without changing display modes");
+                drop(pause);
+                self.clear_recovery_file()?;
+                *self.inner.recovery.lock().unwrap() = None;
+                if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
+                self.restore_idle_dpi_locked();
+                return Ok(());
+            }
             let temp_slice = temp.map(std::slice::from_ref).unwrap_or_default();
             let baseline_managed: Vec<_> = managed.iter().filter(|d| temp.is_none_or(|t| d.id != t.id)).cloned().collect();
             if (ready && temp.is_some()) || (!ready && may_restore) {
@@ -502,6 +528,18 @@ pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, rep
 // A strict restore can itself wake an originally inactive target before its mode is verified.
 pub(super) fn rollback_covers_targets(live: &[ActiveTargetKey], before: &[ActiveTargetKey], requested: &[ActiveTargetKey]) -> bool {
     live.iter().all(|t| before.contains(t) || requested.contains(t))
+}
+
+fn can_keep_visible_layout(physical_only: bool, temporary_remains: bool, timings_complete: bool) -> bool {
+    physical_only && !temporary_remains && timings_complete
+}
+
+#[test]
+fn reconnect_only_keeps_a_confirmed_physical_layout() {
+    assert!(can_keep_visible_layout(true, false, true));
+    assert!(!can_keep_visible_layout(false, false, true));
+    assert!(!can_keep_visible_layout(true, true, true));
+    assert!(!can_keep_visible_layout(true, false, false));
 }
 
 pub(super) fn recover_visible_layout(

@@ -101,6 +101,7 @@ class VideoDecoder(
     private val sessionGen: AtomicLong,
     private val onRequestKeyframe: () -> Unit,
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
+    private val onOutputFrame: (Long) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
@@ -892,6 +893,7 @@ class VideoDecoder(
                         return
                     }
                     c.releaseOutputBuffer(outIdx, true)
+                    onOutputFrame(token)
                     inputsWithoutOutput.set(0)
                     val gen = recoveryGen.get()
                     val targetPts = recoveryPtsUs.get()

@@ -94,7 +94,17 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, width: Int, height: Int): RcUiState =
     if (frameToken != activeToken) this
-    else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height))
+    else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height)).confirmExtension()
+
+// The control stream (pin, roster) and video datagrams can arrive in either order.
+// This path is used only by hosts that guarantee a bound capture from frame zero.
+internal fun RcUiState.confirmExtension(): RcUiState {
+    if (!extendedDisplayMode || extendMeter == null || extendedVirtualId.isNullOrEmpty()) return this
+    val current = monitors.getOrNull(currentMonitorIndex)
+    val ready = hasFirstFrame && current?.isVirtual == true && current.id == extendedVirtualId &&
+        monitors.count { it.id == extendedVirtualId } == 1
+    return if (extendedDisplayPending == !ready) this else copy(extendedDisplayPending = !ready)
+}
 
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
@@ -139,6 +149,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Wireless Secondary Display handshake trackers (cleared on session reset).
     @Volatile private var extendedBaselineVirtualIds: Set<String> = emptySet()
     @Volatile private var extendedCreateDispatched: Boolean = false
+    @Volatile private var privacyStatusSession: Long = Long.MIN_VALUE
+    @Volatile private var monitorStatusSession: Long = Long.MIN_VALUE
+    @Volatile private var extendedRestoreSession: Long = Long.MIN_VALUE
     @Volatile private var pendingExtendedMuteAudio: Boolean = false
 
     @Volatile
@@ -154,6 +167,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     val decoder = VideoDecoder(
         sessionGen = sessionGen,
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
+        onOutputFrame = { token ->
+            if (sessionGen.get() == token) _ui.value.extendMeter?.videoDecoded()
+        },
         onOutputSizeChanged = { token, width, height ->
             mainHandler.post {
                 _ui.update { it.withDecodedFrame(sessionGen.get(), token, width, height) }
@@ -849,6 +865,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenHeightPx,
                 screenHz,
                 gen,
+                extendedDisplay = true,
             )
             if (err.isEmpty()) {
                 sendHostQualityNow()
@@ -873,10 +890,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun toggleExtendedDisplayMode(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
         val st = _ui.value
         if (st.hostMac || st.sessionPhase != SessionPhase.Connected) return
+        if (st.extendMeter != null) {
+            disconnectAndReturnToDevices()
+            return
+        }
         if (st.extendedDisplayMode || st.extendedDisplayPending) {
             val extId = st.extendedVirtualId
             extendedCreateDispatched = false
             pendingExtendedMuteAudio = false
+            extendedRestoreSession = Long.MIN_VALUE
             _ui.update {
                 it.copy(
                     extendedDisplayMode = false,
@@ -891,7 +913,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         val spec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         extendedBaselineVirtualIds = st.monitors.filter { it.isVirtual }.map { it.id }.toSet()
-        extendedCreateDispatched = true
+        extendedCreateDispatched = false
         _ui.update {
             it.copy(
                 phoneSpec = spec,
@@ -901,7 +923,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                 touchMode = TouchMode.Direct,
             )
         }
-        createFollowVirtualDisplay(screenWidthPx, screenHeightPx, screenHz)
+        val token = sessionGen.get()
+        if (st.privacyScreen) restoreDisplaysForExtension(token, st.privacyAllowed)
+        else maybeCreateExtendedDisplay(token)
     }
 
     fun connectToDevice(
@@ -1019,7 +1043,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun disconnectAndReturnToDevices() {
-        val extId = _ui.value.extendedVirtualId
+        val extId = _ui.value.takeIf { it.extendMeter == null }?.extendedVirtualId
         extendedBaselineVirtualIds = emptySet()
         extendedCreateDispatched = false
         pendingExtendedMuteAudio = false
@@ -1146,6 +1170,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         // A Mac host reports no virtual display driver, but its privacy cover works without one.
         if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED && !st.hostMac) {
             openCreateVirtualDisplay(forNoDisplay = false)
+            return
+        }
+        if (st.extendedDisplayMode && !st.privacyScreen) {
+            showToast("无线副屏开启时不能启用隐私屏")
             return
         }
         val next = !st.privacyScreen
@@ -1466,8 +1494,15 @@ class RcViewModel : ViewModel(), NativeCallback {
      * preview gets a fixed low preset, Fullscreen gets the user's choice. Reads the state
      * when it runs (under a lock) so quick Hub/Fullscreen toggles always end on the latest.
      */
+    private val qualitySyncQueued = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun syncHostQuality() {
-        sessionCtrlExecutor.execute { sendHostQualityNow() }
+        // Rapid changes before this worker runs need only one native update.
+        if (!qualitySyncQueued.compareAndSet(false, true)) return
+        sessionCtrlExecutor.execute {
+            qualitySyncQueued.set(false)
+            sendHostQualityNow()
+        }
     }
 
     private fun sendHostQualityNow() {
@@ -1864,6 +1899,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         if (phase == SessionPhase.Connected) {
+            maybeCreateExtendedDisplay(sessionToken)
             syncHostQuality()
             syncWatchWindows()
             if (pendingExtendedMuteAudio) {
@@ -1897,6 +1933,30 @@ class RcViewModel : ViewModel(), NativeCallback {
                     maxKbps = maxKbps,
                 ),
             )
+        }
+    }
+
+    override fun onVideoTiming(sessionToken: Long, hostUs: Int, encodeUs: Int) {
+        if (sessionGen.get() == sessionToken) _ui.value.extendMeter?.videoP95 = hostUs to encodeUs
+    }
+
+    override fun onExtendStatus(sessionToken: Long, id: String, sampleHz: Int) {
+        if (sessionGen.get() != sessionToken || id.isEmpty()) return
+        val st = _ui.value
+        if (!st.extendedDisplayMode) return
+        if (sampleHz != 0) {
+            if (st.extendedVirtualId == id) st.extendMeter?.hostHz = sampleHz
+            return
+        }
+        val meter = com.rc.android.model.ExtendMeter()
+        _ui.update {
+            if (sessionGen.get() != sessionToken || !it.extendedDisplayMode) it
+            else it.copy(extendedVirtualId = id, extendedDisplayPending = true, extendMeter = meter).confirmExtension()
+        }
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == sessionToken && _ui.value.extendMeter === meter) {
+                RcNative.nativeSetDisplayEdge(id, _ui.value.extendedDisplayEdge.wireValue)
+            }
         }
     }
 
@@ -1938,6 +1998,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         _ui.update {
             if (sessionGen.get() != sessionToken) return@update it
+            if (it.extendMeter != null) {
+                return@update it.copy(monitors = list, currentMonitorIndex = clamped).confirmExtension()
+            }
             val extStillAlive = it.extendedVirtualId?.let { eid -> list.any { m -> m.id == eid } } ?: false
             it.copy(
                 monitors = list,
@@ -1946,8 +2009,18 @@ class RcViewModel : ViewModel(), NativeCallback {
                 extendedDisplayMode = if (it.extendedDisplayMode && !it.extendedDisplayPending && !extStillAlive) false else it.extendedDisplayMode,
             )
         }
+        monitorStatusSession = sessionToken
+        maybeCreateExtendedDisplay(sessionToken)
+    }
+
+    private fun maybeCreateExtendedDisplay(sessionToken: Long) {
+        if (sessionGen.get() != sessionToken || privacyStatusSession != sessionToken ||
+            monitorStatusSession != sessionToken || extendedRestoreSession == sessionToken
+        ) return
         val stNow = _ui.value
-        if (stNow.extendedDisplayPending && stNow.sessionPhase == SessionPhase.Connected && !stNow.hostMac) {
+        if (stNow.extendMeter != null) return // host already owns the display
+        val list = stNow.monitors
+        if (stNow.extendedDisplayPending && stNow.sessionPhase == SessionPhase.Connected && !stNow.hostMac && !stNow.privacyScreen) {
             if (!extendedCreateDispatched) {
                 extendedBaselineVirtualIds = list.filter { it.isVirtual }.map { it.id }.toSet()
                 extendedCreateDispatched = true
@@ -1955,7 +2028,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 val spec = stNow.phoneSpec
                 if (!devId.isNullOrEmpty()) {
                     ioExecutor.execute {
-                        if (sessionGen.get() == sessionToken) {
+                        if (sessionGen.get() == sessionToken && _ui.value.extendedDisplayPending && !_ui.value.privacyScreen) {
                             RcNative.nativeCreateVirtualDisplay(
                                 devId,
                                 true,
@@ -2267,6 +2340,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int) {
         if (sessionGen.get() != sessionToken) return
         // Position precedes CursorUse/Shape on recovery. Store it immediately; visibility is a draw decision.
+        _ui.value.extendMeter?.receive()
         _hostCursor.value = HostCursor(visible, x, y)
     }
 
@@ -2320,7 +2394,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onVdisplayError(sessionToken: Long, message: String) {
         if (sessionGen.get() != sessionToken) return
         if (message.isNotEmpty()) {
-            val wasPendingExt = _ui.value.extendedDisplayPending
+            // A position adjustment can fail while capture is still starting.
+            // Never cancel the bound session or claim readiness because of that.
+            val wasPendingExt = _ui.value.let { it.extendedDisplayPending && it.extendMeter == null }
             if (wasPendingExt) {
                 extendedCreateDispatched = false
                 pendingExtendedMuteAudio = false
@@ -2328,7 +2404,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             _ui.update {
                 it.copy(
                     vdisplayError = message,
-                    extendedDisplayPending = false,
+                    extendedDisplayPending = it.extendedDisplayPending && !wasPendingExt,
                     extendedDisplayMode = if (wasPendingExt) false else it.extendedDisplayMode,
                 )
             }
@@ -2369,12 +2445,58 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private fun cancelExtensionRestore(token: Long, message: String) {
+        if (sessionGen.get() != token) return
+        _ui.update { if (sessionGen.get() != token) it else it.copy(
+            extendedDisplayMode = false, extendedDisplayPending = false, pendingPrivacy = null,
+        ) }
+        mainHandler.post { if (sessionGen.get() == token) showToast(message) }
+    }
+
+    private fun restoreDisplaysForExtension(token: Long, allowed: Boolean) {
+        if (sessionGen.get() != token || !_ui.value.extendedDisplayPending) return
+        if (!allowed) {
+            cancelExtensionRestore(token, "当前连接没有恢复实体屏的权限")
+            return
+        }
+        if (extendedRestoreSession == token) return
+        extendedRestoreSession = token
+        monitorStatusSession = Long.MIN_VALUE
+        _ui.update { if (sessionGen.get() == token) it.copy(pendingPrivacy = false) else it }
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == token && _ui.value.extendedDisplayPending) {
+                RcNative.nativeSetPrivacyScreen(false)
+            }
+        }
+        mainHandler.postDelayed({
+            if (extendedRestoreSession == token) {
+                extendedRestoreSession = Long.MIN_VALUE
+                cancelExtensionRestore(token, "等待电脑恢复实体屏超时，未创建副屏")
+            }
+        }, 15_000L)
+    }
+
     override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
         if (sessionGen.get() != sessionToken) return
         mainHandler.removeCallbacks(privacyTimeout)
+        val restoring = extendedRestoreSession == sessionToken
         _ui.update {
             if (sessionGen.get() != sessionToken) it
             else it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null)
+        }
+        privacyStatusSession = sessionToken
+        if (restoring && (!on || error.isNotEmpty())) {
+            extendedRestoreSession = Long.MIN_VALUE
+            if (!on && error.isEmpty()) {
+                // Host sends the refreshed, restored monitor list after this acknowledgement.
+                monitorStatusSession = Long.MIN_VALUE
+            } else {
+                cancelExtensionRestore(sessionToken, error.ifBlank { "未能恢复电脑实体屏" })
+            }
+        } else if (!restoring && on && _ui.value.extendedDisplayPending) {
+            restoreDisplaysForExtension(sessionToken, allowed)
+        } else if (!on) {
+            maybeCreateExtendedDisplay(sessionToken)
         }
         if (allowed) {
             val devId = _ui.value.activeDevice?.id ?: return
@@ -2448,6 +2570,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         data: ByteArray,
     ) {
         if (sessionGen.get() != sessionToken) return
+        _ui.value.extendMeter?.videoReceived()
         if (_ui.value.streamingHdr != hdr) {
             _ui.update { st ->
                 if (sessionGen.get() != sessionToken || st.streamingHdr == hdr) st

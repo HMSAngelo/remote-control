@@ -176,6 +176,33 @@ impl PrivacyController {
     /// monitors during active privacy mode). While privacy is active, topology
     /// persistence is disabled and woken physical monitors are re-suppressed.
     #[allow(clippy::too_many_arguments)]
+    /// Slots and even the peer-derived GUID may be reused on a quick reconnect.
+    /// Do not close a replacement target, a persistent screen or another peer's.
+    pub(crate) fn release_extension(&self, vd: &VirtualDisplayManager, created: &VirtualDisplayInfo,
+        before: impl FnOnce()) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let Some(current) = vd.list().into_iter().find(|d| d.id == created.id) else { return Ok(()) };
+        anyhow::ensure!(current.kind == DisplayKind::Temporary && current.source == created.source &&
+            current.target_id == created.target_id && current.adapter_luid == created.adapter_luid,
+            "Extend target changed; leaving replacement untouched");
+        self.check_display_close(vd, &created.id)?;
+        before();
+        let removed = vd.close_by_id_if_present(&created.id, self.is_active());
+        if !matches!(removed, Ok(None)) { self.verify_after_display_change(vd)?; }
+        removed.map(|_| ())
+    }
+
+    /// A tablet is an extra desktop output, never a privacy transition.
+    pub(crate) fn create_extension(&self, vd: &VirtualDisplayManager, peer: &str, name: &str,
+        spec: crate::proto::VdisplaySpec) -> Result<VirtualDisplayInfo> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        anyhow::ensure!(!self.is_active(), "Exit privacy mode before starting Extend");
+        // add_remote preserves attached physical paths. The non-persistent
+        // driver path is reserved for privacy and excludes physical targets.
+        vd.add_remote(peer, name, DisplayKind::Temporary, spec.width, spec.height,
+            spec.hz, spec.dpi_percent)
+    }
+
     pub fn create_display(
         &self,
         vd: &VirtualDisplayManager,

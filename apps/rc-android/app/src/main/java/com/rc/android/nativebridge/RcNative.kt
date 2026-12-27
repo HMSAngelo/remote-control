@@ -4,6 +4,8 @@ interface NativeCallback {
     fun onDevicesUpdated(devicesJson: String)
     fun onSessionState(sessionToken: Long, state: String, message: String)
     fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int)
+    fun onVideoTiming(sessionToken: Long, hostUs: Int, encodeUs: Int)
+    fun onExtendStatus(sessionToken: Long, id: String, sampleHz: Int)
     fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int)
     fun onWindows(sessionToken: Long, windowsJson: String)
     fun onAppIcon(sessionToken: Long, appKey: String, pngBytes: ByteArray)
@@ -78,6 +80,7 @@ object RcNative {
         screenH: Int,
         screenHz: Int,
         sessionToken: Long,
+        extendedDisplay: Boolean = false,
     ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()

@@ -244,6 +244,11 @@ fun FullscreenScreen(
     var draftTapNonce by remember { mutableIntStateOf(0) }
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val hostComposeView = LocalView.current
+    DisposableEffect(hostComposeView) {
+        val previous = hostComposeView.isSoundEffectsEnabled
+        hostComposeView.isSoundEffectsEnabled = false
+        onDispose { hostComposeView.isSoundEffectsEnabled = previous }
+    }
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
     val nativeInput = remember(hostComposeView) {
         NativeTouchInput({ hostComposeView.postOnAnimation(it) }, { sendNativeFrame(it) })
@@ -1199,6 +1204,15 @@ fun FullscreenScreen(
                 directDragPos = directDragPos,
             )
 
+            if (state.extendedDisplayPending && state.hintCode != HINT_NO_DISPLAY) {
+                Box(Modifier.fillMaxSize().background(Color(0xFF101E33)), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.Text(
+                        if (RcL10n.current.isEn) "Waiting for the extended display…" else "正在等待扩展屏首帧…",
+                        color = Color.White,
+                    )
+                }
+            }
+
             if (state.hintCode == HINT_NO_DISPLAY) {
                 Box(
                     modifier = Modifier
@@ -1242,6 +1256,7 @@ fun FullscreenScreen(
         // Real-time floating Performance HUD overlay in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud) {
             StatsHudBadge(
+                meter = state.extendMeter,
                 liveStats = liveStats,
                 streamMeta = state.streamMeta,
                 hdrActive = state.streamingHdr,

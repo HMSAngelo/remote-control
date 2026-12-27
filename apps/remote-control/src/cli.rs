@@ -147,10 +147,10 @@ pub fn code(a: CodeArgs) -> Result<()> {
     if a.batch {
         if a.revoke {
             let reply = node::call_here("batch-revoke").with_context(|| {
-                "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+                "cannot reach a local Royal Air Force node; start the lobby, the background service, or `remote-control host` in this session"
             })?;
             if reply.trim() == "err\tunknown request batch-revoke" {
-                bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+                bail!("update and restart the running Royal Air Force service, lobby, or host to match this CLI");
             }
             if reply.starts_with("err\t") {
                 bail!("the node could not revoke the active batch code");
@@ -174,13 +174,13 @@ pub fn code(a: CodeArgs) -> Result<()> {
             bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
         }
         let reply = node::call_here(&format!("batch-code\t{ttl}\t{max_devices}")).with_context(|| {
-            "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+            "cannot reach a local Royal Air Force node; start the lobby, the background service, or `remote-control host` in this session"
         })?;
         println!("{}", format_batch_code_output(&reply, ttl, max_devices, a.json)?);
         return Ok(());
     }
     let reply = node::call_here("code-cli").with_context(|| {
-        "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+        "cannot reach a local Royal Air Force node; start the lobby, the background service, or `remote-control host` in this session"
     })?;
     println!("{}", format_code_output(&reply, a.json)?);
     Ok(())
@@ -188,7 +188,7 @@ pub fn code(a: CodeArgs) -> Result<()> {
 
 fn format_batch_code_output(reply: &str, ttl_hours: u64, max_devices: usize, json: bool) -> Result<String> {
     if reply.trim().starts_with("err\tunknown request batch-code") {
-        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+        bail!("update and restart the running Royal Air Force service, lobby, or host to match this CLI");
     }
     if reply.starts_with("err\t") {
         bail!("the node could not issue a batch enrollment code");
@@ -223,10 +223,10 @@ fn format_batch_code_output(reply: &str, ttl_hours: u64, max_devices: usize, jso
 fn format_code_output(reply: &str, json: bool) -> Result<String> {
     // Never echo a malformed reply: it may still contain a usable invitation.
     if reply.trim() == "err\tunknown request code-cli" {
-        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+        bail!("update and restart the running Royal Air Force service, lobby, or host to match this CLI");
     }
     if reply.starts_with("err\t") {
-        bail!("the node could not issue a connection code; in service mode, open the Remote Control lobby first");
+        bail!("the node could not issue a connection code; in service mode, open the Royal Air Force lobby first");
     }
     let code = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("unexpected node reply to code request"))?.trim();
     let parsed = ConnCode::decode(code).map_err(|_| anyhow!("invalid connection code returned by node"))?;
@@ -461,7 +461,7 @@ fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&s
     if needs_batch {
         let capability = request("batch-capable").context("could not check batch enrollment support on the local node")?;
         if capability.trim() != "ok" {
-            bail!("update and restart the running Remote Control service, lobby, or host before using a batch enrollment code");
+            bail!("update and restart the running Royal Air Force service, lobby, or host before using a batch enrollment code");
         }
     }
     for (what, line) in requests {
@@ -514,7 +514,7 @@ pub fn wol(a: WolArgs) -> Result<()> {
         }
     }
     if !via.is_empty() {
-        bail!("--via requires a running local Remote Control node (lobby, background service, or `remote-control host`)");
+        bail!("--via requires a running local Royal Air Force node (lobby, background service, or `remote-control host`)");
     }
     let mac = if let Ok(octets) = crate::wol::parse_mac(&target) {
         crate::wol::format_mac(octets)
@@ -946,8 +946,8 @@ mod tests {
     fn code_output_explains_old_node_and_closed_lobby() {
         let old = format_code_output("err\tunknown request code-cli\r\n", false).unwrap_err();
         assert!(old.to_string().contains("update and restart"));
-        let closed = format_code_output("err\tOpen the Remote Control lobby before generating a connection code", true);
-        assert!(closed.unwrap_err().to_string().contains("open the Remote Control lobby"));
+        let closed = format_code_output("err\tOpen the Royal Air Force lobby before generating a connection code", true);
+        assert!(closed.unwrap_err().to_string().contains("open the Royal Air Force lobby"));
     }
 
     #[test]

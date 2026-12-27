@@ -8,7 +8,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -54,6 +54,8 @@ use crate::{log, pipeline::PipeShared, proto::Msg};
 /// The cursor image and its size limit are shared with the Android viewer.
 pub use rc_proto::proto::{CursorImage, MAX_CURSOR_SIDE as MAX_SIDE};
 const POLL: Duration = Duration::from_millis(20);
+const EXTEND_POLL: Duration = Duration::from_millis(5);
+const AWAY_POLL: Duration = Duration::from_millis(250);
 
 /// Converts either a color or monochrome cursor into top-down premultiplied
 /// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
@@ -653,7 +655,16 @@ impl RelativeMouseHint {
 /// sends its shape when it changes, at the size the host shows it.
 /// Also emits semantic `Msg::CursorMeta` (`0` normal, `1` interactive/resize, `2` text)
 /// for mobile trackpad Hover Assist without falsely popping up the soft keyboard.
-pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
+pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8, extend_only: bool,
+    pointer: tokio::sync::watch::Sender<(u64, bool, u16, u16)>) {
+    // Leave ordinary remote-control timing untouched. Give the Extend sampler
+    // headroom over 120 Hz without requesting sub-millisecond sleeps.
+    let _timer = extend_only.then(|| crate::audio::TimerPeriodGuard::enter(1));
+    let mut next_poll = Instant::now();
+    let mut sample_start = next_poll;
+    let mut samples = 0u32;
+    let mut reported_rate = false;
+    let mut next_shape_check = next_poll;
     let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
     let ibeam_cursor = unsafe { LoadCursorW(None, IDC_IBEAM) }.ok();
     let ibeam_img = ibeam_cursor.and_then(read);
@@ -687,10 +698,23 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
         // Nothing to show while the viewer is in the background: look less often.
-        std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
+        let away = sh.viewer_away.load(Ordering::Relaxed);
+        if away || !extend_only {
+            std::thread::sleep(if away { AWAY_POLL } else { POLL });
+            next_poll = Instant::now();
+        } else {
+            let now = Instant::now();
+            // Use deadlines so processing time does not extend every sample interval.
+            // Do not send a burst of stale samples after a scheduler stall.
+            next_poll = (next_poll + EXTEND_POLL).max(now);
+            std::thread::sleep(next_poll.saturating_duration_since(now));
+        }
         let generation = sh.output.generation();
         if !sh.output.permits(generation) { continue; }
-        let send = |m| out.send((generation, m)).is_ok();
+        let send = |m| match m {
+            Msg::CursorPos { visible, x, y } if extend_only => pointer.send((generation, visible, x, y)).is_ok(),
+            other => out.send((generation, other)).is_ok(),
+        };
         if previous != generation {
             previous = generation;
             ids.clear();
@@ -698,10 +722,11 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             last_meta = None;
             last_screen_pos = None;
             host_pointer = HostPointer::default();
+            next_shape_check = Instant::now();
             if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
         }
         poll_ticks = poll_ticks.wrapping_add(1);
-        if poll_ticks.is_multiple_of(50) {
+        if poll_ticks.is_multiple_of(if extend_only && !away { 200 } else { 50 }) {
             base_size = read_console_cursor_base_size();
         }
         // In service mode the cursor of the UAC prompt or lock screen is only
@@ -721,6 +746,20 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                 break;
             }
             continue;
+        }
+        if extend_only {
+            samples += 1;
+            let elapsed = sample_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let sample_hz = (samples as f64 / elapsed.as_secs_f64()).round().max(1.0) as u16;
+                if !reported_rate && !away && let Some(id) = sh.monitors.extension_id() {
+                    log!("Extend: cursor {id} first interval {sample_hz} Hz");
+                    reported_rate = true;
+                }
+                if let Some(id) = sh.monitors.extension_id() && !send(Msg::ExtendStatus { id, sample_hz }) { break; }
+                sample_start = Instant::now();
+                samples = 0;
+            }
         }
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
         let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
@@ -762,15 +801,28 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             break;
         }
 
-        let inside = showing && decision != CursorDecision::Hidden && !wanted_relative && on_display;
+        let baked_drag = extend_only && on_display && sh.extend_dxgi.load(Ordering::Acquire) && {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+            unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+        };
+        let inside = !baked_drag && showing && decision != CursorDecision::Hidden && !wanted_relative && on_display;
         let recently_injected = sh.ms_since_pointer_inject() < 150;
-        let hidden_here = on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
+        let hidden_here = baked_drag || on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
         if let Some(pos) = host_pointer.observe(inside, hidden_here, recently_injected, pt_changed, || {
             crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1)
         }) && !send(pos) {
             break;
         }
 
+        // Cursor position is already sent above. Keep the cost of DPI/shape lookups
+        // at the ordinary cadence; visibility transitions still win immediately.
+        if extend_only {
+            let now = Instant::now();
+            if now < next_shape_check && last.is_some_and(|k| k.0 == resolved_cursor.is_some()) {
+                continue;
+            }
+            next_shape_check = now + POLL;
+        }
         let (sys_metric, mon_metric, key) = match resolved_cursor {
             None => (0, 0, (false, 0, 0, 0)),
             Some(h) => {

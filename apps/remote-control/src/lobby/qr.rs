@@ -892,7 +892,7 @@ mod tests {
     #[test]
     fn share_image_has_valid_dimensions_quiet_zone_and_opaque_pixels() {
         let qr = QrCode::encode("rc1q8zk3vd6n2w4h7p9xj5c9t4m8r6a2L").unwrap();
-        let img = qr.to_share_image("Remote Control · 扫码连接");
+        let img = qr.to_share_image("Royal Air Force · 扫码连接");
         assert_eq!((img.width, img.height), (512, 568));
         assert_eq!(img.rgba.len(), 512 * 568 * 4);
         // Corners must be pure opaque white quiet zone.

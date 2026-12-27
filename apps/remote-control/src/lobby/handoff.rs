@@ -43,11 +43,11 @@ fn window(pid: u32, class: PCWSTR, title: PCWSTR) -> Option<HWND> {
 }
 
 fn visible(pid: u32) -> Option<bool> {
-    window(pid, PCWSTR::null(), w!("Remote Control")).map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+    window(pid, PCWSTR::null(), w!("Royal Air Force")).map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
 fn ready(pid: u32, hidden: bool) -> bool {
-    let Some(hwnd) = window(pid, PCWSTR::null(), w!("Remote Control")) else { return false };
+    let Some(hwnd) = window(pid, PCWSTR::null(), w!("Royal Air Force")) else { return false };
     window(pid, TRAY_CLASS, PCWSTR::null()).is_some()
         && window(pid, goaway::WINDOW_CLASS, PCWSTR::null()).is_some()
         && unsafe {

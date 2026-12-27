@@ -1,6 +1,5 @@
 package com.rc.android.ui
 
-import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -79,13 +78,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -97,7 +93,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.input.TouchpadRotation
-import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.input.WinKeyRemap
 import com.rc.android.model.AdaptiveBitrateMode
@@ -849,22 +844,12 @@ private fun ControlCenterDisplayPage(
         if (!state.hostMac) {
             val spec = state.phoneSpec
             P2MenuSep()
-            P2ToggleRow(
-                title = if (s.isEn) "Wireless Extended Display" else "无线副屏模式（局域网超低延迟）",
-                subtitle = if (state.extendedDisplayPending) {
-                    if (s.isEn) "Creating ${spec.width}×${spec.height} @ ${spec.hz}Hz display…"
-                    else "正在创建 ${spec.width}×${spec.height} · ${spec.hz}Hz 扩展屏…"
-                } else if (state.extendedDisplayMode) {
-                    if (s.isEn) "Active · auto-closes when disconnected"
-                    else "已启用 · 断开后自动关闭虚拟屏，不残留副屏"
-                } else {
-                    if (s.isEn) "Use this screen as a ${spec.width}×${spec.height} ${spec.hz}Hz PC monitor"
-                    else "把本机作为 ${spec.width}×${spec.height} · ${spec.hz}Hz 电脑扩展副屏"
-                },
-                checked = state.extendedDisplayMode || state.extendedDisplayPending,
-                enabled = state.sessionPhase == SessionPhase.Connected,
-                onCheckedChange = { onToggleExtendedDisplay() },
-            )
+            P2SectionLabel(if (state.extendedDisplayPending)
+                (if (s.isEn) "Extended Display · Waiting for video" else "扩展屏 · 等待首帧")
+                else if (state.extendedDisplayMode)
+                (if (s.isEn) "Extended Display · Active" else "扩展屏 · 专用会话")
+                else (if (s.isEn) "For Extend mode, use Extend on the device list" else "扩展屏请从设备列表点「扩展屏」连接"))
+            if (state.extendedDisplayMode) {
             P2SectionLabel(if (s.isEn) "Extended Display Position" else "副屏相对主屏位置")
             val edgeOptions = remember(s) {
                 listOf(
@@ -883,6 +868,7 @@ private fun ControlCenterDisplayPage(
                 },
                 modifier = Modifier.padding(bottom = 8.dp),
             )
+            }
             val matchLabel = if (s.isEn) {
                 "＋ Match Screen (${spec.width}×${spec.height} · ${spec.hz}Hz)"
             } else {
@@ -1204,8 +1190,6 @@ private fun ControlCenterGamepadPage(
     onInstallDriver: () -> Unit,
 ) {
     val s = RcL10n.current
-    val context = LocalContext.current
-    var lastPreviewMs by remember { mutableLongStateOf(0L) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         P2SubHeader(title = s.fsNavGamepadTitle, onBack = onBack)
@@ -1275,11 +1259,6 @@ private fun ControlCenterGamepadPage(
             onFractionChange = { f ->
                 val updated = layout.withRumbleStrength(f)
                 onLayoutChange(updated)
-                val now = SystemClock.elapsedRealtime()
-                if (f > 0.01f && now - lastPreviewMs >= 160L) {
-                    lastPreviewMs = now
-                    VirtualGamepadHaptics.playRumblePreview(context, f)
-                }
             },
         )
 
@@ -1865,7 +1844,6 @@ private fun P2Switch(
     onDisabledClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
     val trackW = 36.dp
     val trackH = 20.dp
     val pad = 2.dp
@@ -1902,7 +1880,6 @@ private fun P2Switch(
                 indication = null,
             ) {
                 if (enabled) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onCheckedChange(!checked)
                 } else {
                     onDisabledClick?.invoke()
@@ -1930,7 +1907,6 @@ private fun P2SegmentedBar(
 ) {
     if (options.isEmpty()) return
     val currentOnSelect by rememberUpdatedState(onSelect)
-    val haptics = LocalHapticFeedback.current
     val selectedIndex = options.indexOfFirst { it.first == selectedValue }.coerceAtLeast(0)
     val thumbPosState = animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
@@ -1975,7 +1951,6 @@ private fun P2SegmentedBar(
                                 indication = null,
                             ) {
                                 if (!selected) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     currentOnSelect(value)
                                 }
                             }
@@ -2015,7 +1990,6 @@ private fun P2AudioSliderRow(
     onToggleMute: () -> Unit,
     onSetVolume: (Int, Boolean) -> Unit,
 ) {
-    val haptics = LocalHapticFeedback.current
     val currentOnSetVolume by rememberUpdatedState(onSetVolume)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(volume / 100f) }
@@ -2065,7 +2039,6 @@ private fun P2AudioSliderRow(
             onDragStart = { frac ->
                 dragging = true
                 dragFraction = frac
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
             },
             onDragMove = { frac, changed ->
