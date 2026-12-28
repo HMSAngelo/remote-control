@@ -156,6 +156,7 @@ pub(super) fn path_key(p: &DISPLAYCONFIG_PATH_INFO) -> TargetKey {
 // monitor combination. Remove it from the current topology before the driver unplug.
 // Never apply an empty topology, activate the global Extend preset, or save a preference.
 pub(super) struct CloseLayout {
+    survivors: Vec<(TargetKey, DisplayModeInfo)>,
     retained: Vec<RetainedOutput>,
     pub(super) dormant: Vec<TargetKey>,
     pub(super) detached: bool,
@@ -206,6 +207,7 @@ impl CloseLayout {
         }
         Some((
             Self {
+                survivors: Vec::new(),
                 retained,
                 dormant,
                 detached: false,
@@ -229,6 +231,17 @@ impl CloseLayout {
         ) else {
             return Ok(None);
         };
+        // Before pre-detach: remember actual modes, not initial creation requests.
+        for path in named_active_paths(&keep) {
+            let key = TargetKey::from_path(&path);
+            if guard.retained.iter().any(|r| r.managed && r.key == key) {
+                if let Some(mode) = query_display_mode(&path.device_name) {
+                    if mode.width > 0 && mode.height > 0 && mode.hz > 1 {
+                        guard.survivors.push((key, mode));
+                    }
+                }
+            }
+        }
         // Normal machines have no connected-but-disabled monitors to accidentally light.
         if !guard.dormant.is_empty() {
             normalize_topology_positions(&keep, &mut modes);
@@ -241,6 +254,48 @@ impl CloseLayout {
             }
         }
         Ok(Some(guard))
+    }
+
+    fn restore_survivors(&self) -> Result<()> {
+        confirm_retained_outputs(&self.retained)?;
+        if self.survivors.is_empty() { return Ok(()); }
+        // Source names may change on primary removal. Never replay positions,
+        // save a temporary mode, or modify a source shared with a physical screen.
+        for pass in 0..3 {
+            if pass != 0 { thread::sleep(Duration::from_millis(200)); }
+            let mut settled = true;
+            for &(key, wanted) in &self.survivors {
+                let paths = list_active_paths();
+                let Some(path) = paths.iter().find(|p| TargetKey::from_path(p) == key) else {
+                    settled = false;
+                    continue;
+                };
+                let name = &path.device_name;
+                if paths.iter().filter(|p| p.device_name.eq_ignore_ascii_case(name)).count() != 1 {
+                    continue;
+                }
+                let wide = HSTRING::from(name.as_str());
+                let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+                if !unsafe { EnumDisplaySettingsW(&wide, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+                    settled = false;
+                    continue;
+                }
+                if !survivor_drift(wanted, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency) {
+                    continue;
+                }
+                settled = false;
+                if pass == 2 { break; }
+                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                dm.dmPelsWidth = wanted.width;
+                dm.dmPelsHeight = wanted.height;
+                dm.dmDisplayFrequency = wanted.hz;
+                let rc = unsafe { ChangeDisplaySettingsExW(&wide, Some(&dm), None, CDS_TYPE(0), None) };
+                log!("vdisplay: post-close restore {name} {}x{}@{}: {rc:?}", wanted.width, wanted.height, wanted.hz);
+            }
+            if settled && pass > 0 { break; }
+            if pass == 2 { log!("vdisplay: survivor mode not confirmed; keeping session active"); }
+        }
+        confirm_retained_outputs(&self.retained)
     }
 
     pub(super) fn finish(&self) -> Result<()> {
@@ -313,10 +368,10 @@ impl CloseLayout {
                 settle = Instant::now() + Duration::from_millis(200);
                 continue;
             } else if Instant::now() >= settle {
-                return confirm_retained_outputs(&self.retained);
+                return self.restore_survivors();
             }
             if Instant::now() >= deadline {
-                return confirm_retained_outputs(&self.retained);
+                return self.restore_survivors();
             }
             thread::sleep(Duration::from_millis(75));
         }
@@ -1761,4 +1816,18 @@ mod edge_position_tests {
         // Left edge is free -> sits directly to the left of primary.
         assert_eq!(compute_non_overlapping_edge_pos(&others, 2800, 1752, DISPLAY_EDGE_LEFT), (-2800, -76));
     }
+}
+
+fn survivor_drift(wanted: DisplayModeInfo, width: u32, height: u32, hz: u32) -> bool {
+    wanted.width != width || wanted.height != height
+        || crate::monitors::normalize_refresh_hz(wanted.hz) != crate::monitors::normalize_refresh_hz(hz)
+}
+
+#[test]
+fn close_layout_survivor_mode() {
+    let wanted = DisplayModeInfo { rect: RECT::default(), width: 2560, height: 1600, hz: 240 };
+    assert!(survivor_drift(wanted, 3840, 2160, 240));
+    assert!(survivor_drift(wanted, 2560, 1600, 60));
+    assert!(survivor_drift(wanted, 2560, 1440, 120));
+    assert!(!survivor_drift(wanted, 2560, 1600, 240));
 }
