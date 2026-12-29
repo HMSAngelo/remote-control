@@ -711,7 +711,67 @@ enum PresentOutcome {
     Skipped,
 }
 
+static HARDWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn hardware_ui() -> bool {
+    HARDWARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn cache_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir)
+        .join("Royal Air Force").join("lobby-bg-cache"))
+}
+
+static CACHE_ON: std::sync::LazyLock<std::sync::atomic::AtomicBool> = std::sync::LazyLock::new(|| {
+    let saved = cache_path().and_then(|path| std::fs::read(path).ok());
+    std::sync::atomic::AtomicBool::new(saved.as_deref() != Some(b"0"))
+});
+
+pub(super) fn cache_on() -> bool {
+    CACHE_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn set_cache(on: bool) -> Result<()> {
+    let path = cache_path().context("LOCALAPPDATA unavailable")?;
+    crate::store::write_atomic(&path, if on { b"1" } else { b"0" })?;
+    CACHE_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+struct AmbientCache {
+    texture: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    stamp: Option<(BgAmbient, Instant)>,
+}
+
+fn reusable(stamp: Option<(BgAmbient, Instant)>, bg: &BgAmbient, now: Instant) -> bool {
+    stamp.is_some_and(|(old, at)| old == *bg && (!bg.animate || now.saturating_duration_since(at) < BG_FRAME_INTERVAL))
+}
+
+impl AmbientCache {
+    fn new(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w, Height: h, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.context("ambient texture")?;
+            let mut view = None;
+            device.CreateRenderTargetView(&texture, None, Some(&mut view))?;
+            Ok(Self { texture, view: view.context("ambient RTV")?, stamp: None })
+        }
+    }
+}
+
 struct GpuCore {
+    ambient: Option<AmbientCache>,
+    cache_failed: bool,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: Option<IDXGISwapChain1>,
@@ -772,6 +832,7 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEV
         match res {
             Ok(()) => {
                 if let (Some(d), Some(c)) = (dev, ctx) {
+                    HARDWARE.store(driver == D3D_DRIVER_TYPE_HARDWARE, std::sync::atomic::Ordering::Relaxed);
                     return Ok((d, c, level));
                 }
             }
@@ -951,6 +1012,8 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
     };
 
     Ok(GpuCore {
+        ambient: None,
+        cache_failed: false,
         device,
         ctx,
         swap: Some(swap),
@@ -1091,6 +1154,8 @@ impl Renderer {
         unsafe {
             self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
+        self.gpu.ambient = None;
+        self.gpu.cache_failed = false;
         self.gpu.rtv = None;
         self.gpu.swap = None;
         unsafe {
@@ -1176,6 +1241,8 @@ impl Renderer {
         unsafe {
             self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
+        self.gpu.ambient = None;
+        self.gpu.cache_failed = false;
         self.gpu.rtv = None;
         let res = unsafe {
             self.swap()?
@@ -1259,7 +1326,7 @@ impl Renderer {
     }
 
     /// Draws the fullscreen ambient wash triangle directly onto the bound RTV (blending disabled).
-    fn draw_bg(&self, bg: &BgAmbient, bg_time: f32) -> Result<()> {
+    fn draw_bg(&self, bg: &BgAmbient, bg_time: f32, rtv: &ID3D11RenderTargetView) -> Result<()> {
         let (w, h) = self.size;
         let cbuf_val = BgCbuf {
             c1_alpha: [bg.c1[0], bg.c1[1], bg.c1[2], bg.base_alpha],
@@ -1275,7 +1342,6 @@ impl Renderer {
         };
         unsafe {
             let ctx = &self.gpu.ctx;
-            let rtv = self.gpu.rtv.as_ref().expect("rtv ensured");
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.gpu.bg_cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                 .context("Map(bg_cbuf)")?;
@@ -1300,6 +1366,38 @@ impl Renderer {
             ctx.OMSetDepthStencilState(None, 0);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.Draw(3, 0);
+        }
+        Ok(())
+    }
+
+    // Keep only the ambient pass in GPU memory. Text, controls and the live
+    // DWM backdrop never enter the cache. No staging texture or CPU readback.
+    fn interactive_bg(&mut self, bg: &BgAmbient, time: f32, resizing: bool) -> Result<()> {
+        let (w, h) = self.size;
+        let enabled = cache_on() && hardware_ui() && !resizing && u64::from(w) * u64::from(h) <= 16_777_216;
+        if !enabled {
+            self.gpu.ambient = None;
+        } else if self.gpu.ambient.is_none() && !self.gpu.cache_failed {
+            match AmbientCache::new(&self.gpu.device, self.size) {
+                Ok(cache) => self.gpu.ambient = Some(cache),
+                Err(e) => {
+                    self.gpu.cache_failed = true;
+                    crate::log!("lobby: GPU background cache unavailable, drawing directly: {e:#}");
+                }
+            }
+        }
+        let Some(cache) = &self.gpu.ambient else {
+            return self.draw_bg(bg, time, self.gpu.rtv.as_ref().context("missing RTV")?);
+        };
+        let now = Instant::now();
+        if !reusable(cache.stamp, bg, now) {
+            self.draw_bg(bg, time, &cache.view)?;
+            self.gpu.ambient.as_mut().unwrap().stamp = Some((*bg, now));
+        }
+        unsafe {
+            let back: ID3D11Texture2D = self.swap()?.GetBuffer(0)?;
+            self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
+            self.gpu.ctx.CopyResource(&back, &self.gpu.ambient.as_ref().unwrap().texture);
         }
         Ok(())
     }
@@ -1376,7 +1474,9 @@ impl Renderer {
         if self.gpu.rtv.is_none() {
             self.gpu.rtv = Some(create_rtv(&self.gpu.device, self.swap()?)?);
         }
-        self.draw_bg(bg, bg_time)?;
+        // Idle animation already runs at 24 Hz: draw directly, without a copy.
+        if let Some(cache) = self.gpu.ambient.as_mut() { cache.stamp = None; }
+        self.draw_bg(bg, bg_time, self.gpu.rtv.as_ref().context("missing RTV")?)?;
         self.replay_egui_draws()?;
         self.present(1)
     }
@@ -1490,8 +1590,9 @@ impl Renderer {
         }
 
         if bg.vivid > 0.001 {
-            self.draw_bg(bg, bg_time)?;
+            self.interactive_bg(bg, bg_time, sync_interval == 0)?;
         } else {
+            self.gpu.ambient = None;
             unsafe {
                 let rtv = self.gpu.rtv.as_ref().expect("rtv ensured above");
                 self.gpu.ctx.ClearRenderTargetView(rtv, &clear_color);
@@ -1967,6 +2068,61 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_gpu_copy_preserves_bgra_and_alpha() -> Result<()> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        let (device, ctx, _) = create_device()?;
+        eprintln!("D3D11 hardware: {}", hardware_ui());
+        let src = AmbientCache::new(&device, (64, 32))?;
+        let dst = AmbientCache::new(&device, (64, 32))?;
+        unsafe {
+            ctx.ClearRenderTargetView(&src.view, &[1.0, 0.0, 0.0, 0.5]);
+            ctx.CopyResource(&dst.texture, &src.texture);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            dst.texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.BindFlags = 0;
+            let mut readback = None;
+            device.CreateTexture2D(&desc, None, Some(&mut readback))?;
+            let readback = readback.context("test staging")?;
+            ctx.CopyResource(&readback, &dst.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pixel = mapped.pData.cast::<[u8; 4]>().read();
+            ctx.Unmap(&readback, 0);
+            // 0.5 lies between two UNORM8 values. Compare against what
+            // this adapter actually stored, not a presumed rounding direction.
+            ctx.CopyResource(&readback, &src.texture);
+            ctx.Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let original = mapped.pData.cast::<[u8; 4]>().read();
+            ctx.Unmap(&readback, 0);
+            assert!(matches!(original, [0, 0, 255, 127 | 128]));
+            assert_eq!(pixel, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_cache_respects_animation_and_theme_changes() {
+        let mut bg = BgAmbient {
+            c1: [0.0; 3], c2: [0.0; 3], c3: [0.0; 3], base: [0.0; 3],
+            base_alpha: 0.4, glow_boost: 1.0, angle_rad: 0.0, vivid: 1.0,
+            style: 0, solid: false, motion_speed: 1.0, animate: true,
+        };
+        let now = Instant::now();
+        assert!(!reusable(None, &bg, now));
+        let stamp = Some((bg, now));
+        assert!(reusable(stamp, &bg, now + Duration::from_millis(8)));
+        assert!(!reusable(stamp, &bg, now + BG_FRAME_INTERVAL));
+        bg.style = 2;
+        assert!(!reusable(stamp, &bg, now));
+        bg.animate = false;
+        assert!(reusable(Some((bg, now)), &bg, now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn lobby_and_bg_ambient_hlsl_shaders_compile() {

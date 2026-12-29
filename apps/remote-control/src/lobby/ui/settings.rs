@@ -100,6 +100,25 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                 });
+            #[cfg(windows)]
+            {
+                let hw = host::hardware_ui();
+                let mut on = host::cache_on();
+                let label = tr("窗口硬件加速 · 玻璃背景缓存", "GPU acceleration · Glass cache");
+                let desc = if hw {
+                    tr("D3D11 硬件渲染 · 复用背景，控件独立刷新", "D3D11 hardware · Reuse the background while controls redraw")
+                } else {
+                    tr("当前使用 WARP 软件渲染，GPU 缓存不可用", "WARP software rendering · GPU cache unavailable")
+                };
+                Item::new(Lead::Icon(ic::DESKTOP), label).desc(desc).show(ui, |ui| {
+                    if switch(ui, &mut on, hw, label).changed() {
+                        if let Err(e) = host::set_cache(on) {
+                            theme_toast = Some(format!("{}: {e}", tr("保存失败", "Save failed")));
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
             let cur_axes = theme::axes();
             let preset_name = theme::PRESETS
                 .iter()
@@ -1257,7 +1276,7 @@ impl App {
 
             let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
             let form_open = self.vdisp_add_open && !at_limit;
-            let local_spec = crate::quality::local_vdisplay_spec();
+            let local_spec = std::cell::LazyCell::new(crate::quality::local_vdisplay_spec);
             if form_open && !self.vdisp_form_init {
                 let (lw, lh, lhz) = match vd {
                     Some(v)

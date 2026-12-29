@@ -313,6 +313,8 @@ pub(super) fn w_sheen(rect: Rect, radius: f32, at: Pos2, reach: f32, color: Colo
         if v.length() > r { c + v.normalized() * r } else { q }
     };
     let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(((nx + 1) * (ny + 1)) as usize);
+    mesh.indices.reserve((6 * nx * ny) as usize);
     for j in 0..=ny {
         for i in 0..=nx {
             let q = inside(pos2(
@@ -807,6 +809,8 @@ pub(super) fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mu
         .response;
     let rows = ui.ctx().data_mut(|d| d.remove_temp::<Option<Vec<(Rect, f32)>>>(set_rows_id())).flatten().unwrap_or_default();
     let rect = r.rect;
+    // Preserve control layout and focus handling; cull only off-screen decoration.
+    if !ui.is_rect_visible(rect.expand(52.0)) { return r; }
     let rad = SET_RADIUS;
     let c = pal();
     let mut shapes = vec![w_shadow(rect, rad, w_shadow_sm().alpha(1.0 - hi))];
