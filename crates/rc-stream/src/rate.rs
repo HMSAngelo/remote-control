@@ -389,6 +389,20 @@ impl RateController {
     /// of delivery before say nothing about the new one, which is judged
     /// afresh once it has delivered for a while (see `update`).
     pub fn new_path(&mut self) {
+        // A route can change halfway through a report. Discard the partial
+        // sample too, otherwise stale ACKs seed the new RTT and capacity.
+        self.rtts.clear();
+        self.acked_bytes = 0;
+        self.offered_bytes = 0;
+        self.failed = 0;
+        self.backlog = false;
+        self.queue_ms = 0.0;
+        self.delivery = 0.0;
+        self.warm = false;
+        self.calm = false;
+        self.lan_fast = false;
+        self.hold_until = self.last_update;
+        self.next_cut = self.last_update;
         self.minima.clear();
         self.link = None;
         self.link_capped = false;
@@ -810,6 +824,22 @@ mod tests {
     use super::*;
 
     const MBPS: f64 = 1e6;
+
+    #[test]
+    fn path_change_discards_partial_report() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(2e6, 40e6), t);
+        c.on_frame_acked(2.0, 900000);
+        c.on_frame_offered(900000);
+        c.on_frame_failed();
+        c.on_backlog();
+        c.set_lan_hint(true);
+        c.new_path();
+        assert!(!c.backlog && !c.lan_fast && c.rtts.is_empty());
+        assert_eq!((c.failed, c.offered_bytes, c.acked_bytes), (0, 0, 0));
+        c.update(t + Duration::from_millis(100));
+        assert!(c.first_ack.is_none());
+    }
 
     /// One 100 ms tick on a link that carries at most `cap` bits per second.
     /// Above capacity the sender sees a backlog and frames wait `queue_ms` longer.

@@ -316,7 +316,7 @@ internal class GlVideoRenderer(
             val st = SurfaceTexture(oesTexId)
             st.setOnFrameAvailableListener({
                 synchronized(lock) {
-                    pendingFrames += 1
+                    pendingFrames = 1
                     renderRequested = true
                     lock.notifyAll()
                 }
@@ -418,9 +418,9 @@ internal class GlVideoRenderer(
 
                     if (drainCount > 0) {
                         try {
-                            repeat(drainCount) {
-                                st.updateTexImage()
-                            }
+                            // SurfaceTexture latches the latest available image. Multiple
+                            // callbacks before this draw need only one GL acquisition.
+                            st.updateTexImage()
                             st.getTransformMatrix(stMatrix)
                             val ts = st.timestamp
                             val packed = DecodedFrameSizeLedger.lookupPacked(ts)
@@ -1692,7 +1692,7 @@ class GlVideoTextureView(
 }
 
 internal fun applySurfaceFrameRate(surface: Surface?, fps: Int) {
-    if (surface == null || !surface.isValid || fps <= 0) return
+    if (surface == null || !surface.isValid || fps < 0) return
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
         runCatching {
             surface.setFrameRate(

@@ -443,3 +443,19 @@ mod tests {
         assert_eq!(redial_backoff(u32::MAX), Duration::from_secs(120));
     }
 }
+
+/// Only live LAN beacons from a remembered peer justify short retries.
+pub fn peer_retry(fails: u32, fresh_lan: bool) -> Duration {
+    if fresh_lan {
+        (redial_backoff(fails) / 2).min(Duration::from_secs(8))
+    } else {
+        redial_backoff(fails)
+    }
+}
+
+#[test]
+fn peer_retry_requires_recent_lan() {
+    assert_eq!(peer_retry(1, true).as_secs(), 2);
+    assert_eq!(peer_retry(8, true).as_secs(), 8);
+    assert_eq!(peer_retry(8, false).as_secs(), 120);
+}

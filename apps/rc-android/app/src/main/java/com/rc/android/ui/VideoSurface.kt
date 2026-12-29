@@ -63,6 +63,7 @@ fun VideoSurface(
         abs(panY) < 1f &&
         cornerRadiusPx <= 0.5f
 
+    val latestFps by rememberUpdatedState(targetFps)
     val latestReady by rememberUpdatedState(onSurfaceReady)
     val latestDestroyed by rememberUpdatedState(onSurfaceDestroyed)
 
@@ -80,6 +81,7 @@ fun VideoSurface(
                     ?: (cwPx to chPx)
                 val vidWDp = with(density) { vidW.toDp() }
                 val vidHDp = with(density) { vidH.toDp() }
+                val appliedRate = remember { intArrayOf(-1) }
                 var activeDirectSurface by remember { mutableStateOf<Surface?>(null) }
 
                 DisposableEffect(Unit) {
@@ -108,7 +110,8 @@ fun VideoSurface(
                                 override fun surfaceCreated(holder: SurfaceHolder) {
                                     val s = holder.surface
                                     if (s != null && s.isValid) {
-                                        applySurfaceFrameRate(s, targetFps)
+                                        applySurfaceFrameRate(s, latestFps)
+                                        appliedRate[0] = latestFps
                                         activeDirectSurface = s
                                         latestReady(s)
                                     }
@@ -122,7 +125,8 @@ fun VideoSurface(
                                 ) {
                                     val s = holder.surface
                                     if (s != null && s.isValid && activeDirectSurface !== s) {
-                                        applySurfaceFrameRate(s, targetFps)
+                                        applySurfaceFrameRate(s, latestFps)
+                                        appliedRate[0] = latestFps
                                         activeDirectSurface = s
                                         latestReady(s)
                                     }
@@ -141,7 +145,11 @@ fun VideoSurface(
                         }
                     },
                     update = { view ->
-                        applySurfaceFrameRate(view.holder.surface, targetFps)
+                        val surface = view.holder.surface
+                        if (surface.isValid && appliedRate[0] != targetFps) {
+                            applySurfaceFrameRate(surface, targetFps)
+                            appliedRate[0] = targetFps
+                        }
                     },
                 )
             }

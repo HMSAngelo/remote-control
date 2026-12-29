@@ -297,7 +297,7 @@ class MainActivity : ComponentActivity() {
             }
 
             val videoRate = state.streamMeta.fps.takeIf { it > 0 } ?: state.quality.fpsPreset
-            LaunchedEffect(state.layer, videoRate) {
+            LaunchedEffect(state.layer, videoRate, state.extendedDisplayMode) {
                 val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
                 if (disp != null) {
                     val attrs = window.attributes
@@ -306,12 +306,8 @@ class MainActivity : ComponentActivity() {
                         val sameRes = disp.supportedModes.filter {
                             it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
                         }
-                        val targetMode = sameRes.filter {
-                            val multiple = kotlin.math.round(it.refreshRate / videoRate)
-                            multiple >= 1f && kotlin.math.abs(it.refreshRate - multiple * videoRate) <= 1f
-                        }.minByOrNull { it.refreshRate }
-                            ?: sameRes.filter { it.refreshRate >= videoRate - 1f }.minByOrNull { it.refreshRate }
-                            ?: sameRes.maxByOrNull { it.refreshRate }
+                        val preferred = playbackHz(sameRes.map { it.refreshRate }, videoRate, state.extendedDisplayMode)
+                        val targetMode = sameRes.firstOrNull { it.refreshRate == preferred }
                         if (targetMode != null) {
                             var changed = false
                             if (attrs.preferredDisplayModeId != targetMode.modeId) {

@@ -3771,7 +3771,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 p.conn = None;
                             }
                             p.fails = p.fails.saturating_add(1);
-                            net_util::redial_backoff(p.fails)
+                            net_util::peer_retry(p.fails, p.remembered && p.lan_addr().is_some())
                         };
                         emit_devices(&inner);
                         // LAN discovery, an incoming hello, a tap, the app coming
@@ -4082,7 +4082,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         p.status = PeerStatus::Offline;
                     }
                     p.fails = p.fails.saturating_add(1);
-                    net_util::redial_backoff(p.fails)
+                    net_util::peer_retry(p.fails, p.remembered && p.lan_addr().is_some())
                 };
                 emit_devices(&inner);
                 tokio::select! {

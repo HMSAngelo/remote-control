@@ -372,7 +372,11 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 if sh.is_stopped() {
                     continue;
                 }
-                let wait = rc_node::peer_book::redial_wait(round);
+                let wait = {
+                    let st = sh.st.lock().unwrap();
+                    let nearby = st.store.get(&id).is_some() && st.peers.get(&id).is_some_and(|p| p.on_lan());
+                    peer_retry(round, nearby)
+                };
                 let forgotten = sh.st.lock().unwrap().store.is_forgotten(&id);
                 if round <= 2 || round.is_multiple_of(20) {
                     let next = if forgotten && round >= FORGOTTEN_TRIES {
@@ -971,4 +975,16 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
         drop(st);
         sh.changed();
     }
+}
+
+fn peer_retry(round: u32, nearby: bool) -> Duration {
+    let normal = rc_node::peer_book::redial_wait(round);
+    if nearby { (normal / 2).min(Duration::from_secs(8)) } else { normal }
+}
+
+#[test]
+fn fresh_lan_retry_does_not_accelerate_offline_peers() {
+    assert_eq!(peer_retry(1, true).as_secs(), 2);
+    assert_eq!(peer_retry(12, true).as_secs(), 8);
+    assert_eq!(peer_retry(12, false).as_secs(), 120);
 }

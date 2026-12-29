@@ -1730,24 +1730,19 @@ pub(crate) fn compute_non_overlapping_edge_pos(
     if !others.iter().any(|&o| rects_overlap(candidate, o)) {
         return (x, y);
     }
-    match edge {
-        crate::proto::DISPLAY_EDGE_LEFT => {
-            let min_left = others.iter().map(|r| r.left).min().unwrap_or(0);
-            (min_left - vw as i32, y)
-        }
-        crate::proto::DISPLAY_EDGE_TOP => {
-            let min_top = others.iter().map(|r| r.top).min().unwrap_or(0);
-            (x, min_top - vh as i32)
-        }
-        crate::proto::DISPLAY_EDGE_BOTTOM => {
-            let max_bottom = others.iter().map(|r| r.bottom).max().unwrap_or(0);
-            (x, max_bottom)
-        }
-        _ => {
-            let max_right = others.iter().map(|r| r.right).max().unwrap_or(0);
-            (max_right, y)
+    // A distant screen in a different row/column must not create a gap
+    // between the desktop and the new output. Walk only actual blockers.
+    for _ in 0..others.len() {
+        let rect = RECT { left: x, top: y, right: x + vw as i32, bottom: y + vh as i32 };
+        let Some(r) = others.iter().find(|r| rects_overlap(rect, **r)) else { break };
+        match edge {
+            crate::proto::DISPLAY_EDGE_LEFT => x = r.left - vw as i32,
+            crate::proto::DISPLAY_EDGE_TOP => y = r.top - vh as i32,
+            crate::proto::DISPLAY_EDGE_BOTTOM => y = r.bottom,
+            _ => x = r.right,
         }
     }
+    (x, y)
 }
 
 /// Repositions an active display `vdisp_name` flush against the requested `edge`
@@ -1803,6 +1798,16 @@ mod edge_position_tests {
         assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_LEFT), (-2800, -76));
         assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_TOP), (-120, -1752));
         assert_eq!(compute_relative_display_pos(2560, 1600, 2800, 1752, DISPLAY_EDGE_BOTTOM), (-120, 1600));
+    }
+
+    #[test]
+    fn staggered_monitors_keep_extend_reachable() {
+        let screens = [
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            RECT { left: 3840, top: -1080, right: 5760, bottom: 0 },
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+        ];
+        assert_eq!(compute_non_overlapping_edge_pos(&screens, 1280, 720, DISPLAY_EDGE_RIGHT), (3840, 180));
     }
 
     #[test]

@@ -48,17 +48,27 @@ struct FrameQueueState {
 }
 
 impl FrameQueue {
-    pub fn push(&self, f: Delivered) -> bool {
+    #[cfg(test)]
+    fn push(&self, f: Delivered) -> bool {
+        matches!(self.enqueue(f), FramePush::Queued)
+    }
+
+    fn enqueue(&self, f: Delivered) -> FramePush {
         let mut s = self.inner.lock().unwrap();
         if s.closed {
-            return false;
+            return FramePush::Closed;
         }
         if f.header.key {
             s.frames.clear();
+        } else if s.frames.len() >= 12 {
+            // GPU rebuild or blocked presentation: never accumulate an unbounded
+            // compressed GOP. Route the loss through the shared keyframe gate.
+            s.frames.clear();
+            return FramePush::DroppedPFrame;
         }
         s.frames.push(f);
         self.cv.notify_one();
-        true
+        FramePush::Queued
     }
 
     pub fn wake(&self) {
@@ -108,7 +118,10 @@ pub async fn run(
         conn,
         ctrl,
         |f| {
-            if !frames.push(f) { return FramePush::Closed; }
+            match frames.enqueue(f) {
+                FramePush::Queued => {}
+                other => return other,
+            }
             if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
             FramePush::Queued
         },
@@ -191,6 +204,16 @@ mod tests {
             complete_at: Instant::now(),
             frame,
         }
+    }
+
+    #[test]
+    fn frame_queue_overload_requests_clean_restart() {
+        let q = FrameQueue::default();
+        for id in 0..12 { assert!(q.push(mk_frame(id, id == 0))); }
+        assert!(matches!(q.enqueue(mk_frame(12, false)), FramePush::DroppedPFrame));
+        assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
+        assert!(q.push(mk_frame(13, true)));
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 13);
     }
 
     #[test]
