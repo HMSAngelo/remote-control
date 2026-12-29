@@ -1196,6 +1196,25 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDevice
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeUpdateWindows(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    version: JString<'_>,
+) -> jstring {
+    let id = jstr(&mut env, id_hex);
+    let version = jstr(&mut env, version);
+    let json = match get_engine() {
+        Some(eng) => match eng.update_windows(&id, version) {
+            Ok(msg) => serde_json::json!({ "ok": true, "message": msg }).to_string(),
+            Err(err) => serde_json::json!({ "ok": false, "message": err.to_string() }).to_string(),
+        },
+        None => serde_json::json!({ "ok": false, "message": "引擎尚未初始化" }).to_string(),
+    };
+    to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeWakeDevice(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,

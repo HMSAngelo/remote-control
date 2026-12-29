@@ -143,6 +143,7 @@ data class DeviceItem(
     val hasSelfHostedRelay: Boolean = false,
     val ask: String = "none", // "none", "in", "out"
     val error: String,
+    val windows: Boolean = false,
     val wolMac: String = "",
 ) {
     val isOnline: Boolean get() = status == "online"

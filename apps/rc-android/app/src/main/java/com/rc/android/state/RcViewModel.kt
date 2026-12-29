@@ -752,6 +752,33 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private var pcUpdateBusy = false
+    fun updateWindows(device: DeviceItem) {
+        if (pcUpdateBusy) return showToast("已有远程更新正在进行 / Update in progress")
+        pcUpdateBusy = true
+        showToast("正在请求升级 / Requesting update: ${device.name}")
+        viewModelScope.launch {
+            try {
+                val reply = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    JSONObject(RcNative.nativeUpdateWindows(device.id, com.rc.android.BuildConfig.VERSION_NAME))
+                }
+                val msg = reply.optString("message")
+                val fields = msg.split('\t')
+                val result = when {
+                    !reply.optBoolean("ok") -> msg
+                    fields.size == 2 && fields[0] == "up_to_date" -> "已是最新版 / Up to date: ${fields[1]}"
+                    fields.size == 3 && fields[0] == "updating" -> "正在安装 / Installing ${fields[1]}，重连后请核对版本"
+                    else -> "更新状态未知 / Update unconfirmed"
+                }
+                showToast("${device.name}: $result")
+            } catch (e: Exception) {
+                showToast("更新未确认 / Unconfirmed: ${e.message}")
+            } finally {
+                pcUpdateBusy = false
+            }
+        }
+    }
+
     fun wakeDevice(device: DeviceItem) {
         ioExecutor.execute {
             val raw = RcNative.nativeWakeDevice(device.id, device.wolMac)
@@ -1821,6 +1848,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     hasSelfHostedRelay = o.optBoolean("has_self_hosted_relay", false),
                     ask = o.optString("ask", "none"),
                     error = o.optString("error"),
+                    windows = o.optBoolean("windows", false),
                     wolMac = o.optString("wol_mac", ""),
                 ),
             )

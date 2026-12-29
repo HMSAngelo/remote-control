@@ -135,6 +135,7 @@ fun DevicesScreen(
     onForgetDevice: (DeviceItem) -> Unit,
     onRenameDevice: (DeviceItem, String) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onUpdateWindows: (DeviceItem) -> Unit,
     onWakeDevice: (DeviceItem) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -146,6 +147,25 @@ fun DevicesScreen(
     val pullState = rememberPullToRefreshState()
     val glassBackdrop = rememberGlassBackdrop()
 
+    var updateTarget by remember { mutableStateOf<DeviceItem?>(null) }
+    updateTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { updateTarget = null },
+            title = { Text(if (s.isEn) "Update ${target.name}?" else "升级「${target.name}」？") },
+            text = { Text(if (s.isEn) "Windows will check for updates and restart the remote service if needed. Only authorized devices can update." else "电脑将检查更新，有新版时安装并重启远程服务。仅限已授权免确认的设备。") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    updateTarget = null
+                    onUpdateWindows(target)
+                }) { Text(if (s.isEn) "Update" else "远程升级") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { updateTarget = null }) {
+                    Text(if (s.isEn) "Cancel" else "取消")
+                }
+            },
+        )
+    }
     var addSheetOpen by remember { mutableStateOf(false) }
     var codeText by remember { mutableStateOf("") }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -417,6 +437,7 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onUpdateWindows = { updateTarget = it },
                                     onWakeDevice = onWakeDevice,
                                 )
                             }
@@ -473,6 +494,7 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onUpdateWindows = { updateTarget = it },
                                     onWakeDevice = onWakeDevice,
                                 )
                             }
@@ -951,6 +973,7 @@ private fun DeviceGroupSection(
     onCancelRemember: (DeviceItem) -> Unit,
     onForgetDevice: (DeviceItem) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onUpdateWindows: (DeviceItem) -> Unit,
     onWakeDevice: (DeviceItem) -> Unit,
 ) {
     Column(
@@ -988,6 +1011,7 @@ private fun DeviceGroupSection(
                                     onCancelAsk = { onCancelRemember(device) },
                                     onForget = { onForgetDevice(device) },
                                     onRetry = { onRetryDevice(device) },
+                        onUpdateWindows = { onUpdateWindows(device) },
                         onWake = { onWakeDevice(device) },
                                 )
                             }
@@ -1017,6 +1041,7 @@ private fun DeviceGroupSection(
                         onCancelAsk = { onCancelRemember(device) },
                         onForget = { onForgetDevice(device) },
                         onRetry = { onRetryDevice(device) },
+                        onUpdateWindows = { onUpdateWindows(device) },
                         onWake = { onWakeDevice(device) },
                     )
                     if (idx < devices.lastIndex) {
@@ -1042,6 +1067,7 @@ private fun DeviceRow(
     onAgree: () -> Unit,
     onRefuse: () -> Unit,
     onCancelAsk: () -> Unit,
+    onUpdateWindows: () -> Unit,
     onForget: () -> Unit,
     onRetry: () -> Unit,
     onWake: () -> Unit,
@@ -1257,6 +1283,7 @@ private fun DeviceRow(
                         onRemember = onRemember,
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
+                        onUpdateWindows = onUpdateWindows,
                         onForget = onForget,
                     )
                 }
@@ -1298,6 +1325,7 @@ private fun DeviceRow(
                         onRemember = onRemember,
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
+                        onUpdateWindows = onUpdateWindows,
                         onForget = onForget,
                     )
                 }
@@ -1411,6 +1439,7 @@ private fun DeviceMenuAnchor(
     onRemember: () -> Unit,
     onCancelAsk: () -> Unit,
     onRetry: () -> Unit,
+    onUpdateWindows: () -> Unit,
     onForget: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -1477,6 +1506,16 @@ private fun DeviceMenuAnchor(
                             onRename()
                         },
                     )
+                    if (device.windows && device.remembered && device.isOnline) {
+                        PopoverMenuItem(
+                            label = if (s.isEn) "Update Windows app" else "远程升级客户端",
+                            icon = Icons.Rounded.Refresh,
+                            onClick = {
+                                onExpandedChange(false)
+                                onUpdateWindows()
+                            },
+                        )
+                    }
                     if (canRemember) {
                         PopoverMenuItem(
                             label = if (s.isEn) "Remember Computer" else "记住这台电脑",

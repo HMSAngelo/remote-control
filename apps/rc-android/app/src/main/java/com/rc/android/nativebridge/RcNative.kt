@@ -129,6 +129,7 @@ object RcNative {
     external fun nativeDownloadClipboardFile(sessionToken: Long, seq: Long, index: Int, fileName: String, destPath: String)
     external fun nativePushFile(sessionToken: Long, fileName: String, srcPath: String)
     external fun nativeSetDeviceMac(idHex: String, mac: String): String
+    external fun nativeUpdateWindows(idHex: String, version: String): String
     external fun nativeWakeDevice(idHex: String, macOverride: String): String
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)

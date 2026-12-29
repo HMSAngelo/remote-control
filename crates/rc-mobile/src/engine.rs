@@ -107,6 +107,7 @@ enum PeerStatus {
 }
 
 struct PeerState {
+    windows: bool,
     name: String,
     form: u8,
     lan: Option<(SocketAddr, Instant)>,
@@ -168,6 +169,7 @@ impl Drop for Keeper {
 impl PeerState {
     fn new() -> Self {
         Self {
+            windows: false,
             name: String::new(),
             form: FORM_UNKNOWN,
             lan: None,
@@ -327,6 +329,7 @@ struct DeviceItemJson {
     has_self_hosted_relay: bool,
     ask: String,
     error: String,
+    windows: bool,
     wol_mac: String,
 }
 
@@ -2334,6 +2337,28 @@ impl Engine {
         Ok(norm.unwrap_or_default())
     }
 
+    /// Request an installer upgrade over the existing paired connection.
+    pub fn update_windows(&self, id: &str, version: String) -> Result<String> {
+        let id = id.parse::<EndpointId>()?;
+        let conn = self.inner.peers.lock().unwrap().get(&id)
+            .filter(|p| p.windows && p.remembered)
+            .and_then(|p| p.conn.clone()).filter(|c| c.close_reason().is_none())
+            .ok_or_else(|| anyhow::anyhow!("需要已记住且在线的 Windows 电脑"))?;
+        self.rt.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(190), async {
+                let (mut send, mut recv) = conn.open_bi().await?;
+                let msg = Msg::AdminReq { kind: rc_proto::proto::ADMIN_TRIGGER_UPDATE, payload: version };
+                send.write_all(&msg.encode()).await?;
+                send.finish()?;
+                match read_msg(&mut recv).await? {
+                    Msg::AdminResp { ok: true, payload } => Ok(payload),
+                    Msg::AdminResp { ok: false, payload } => anyhow::bail!("{payload}"),
+                    _ => anyhow::bail!("Unexpected update response"),
+                }
+            }).await?
+        })
+    }
+
     /// Sends Wake-on-LAN Magic Packets (`FF*6 + MAC*16` on UDP ports 9 and 7) across all local LAN broadcasts.
     pub fn wake_device(&self, id_hex: &str, mac_override: &str) -> Result<String, String> {
         let target = id_hex
@@ -3569,6 +3594,7 @@ fn on_hi(
         if !name.is_empty() {
             p.name = name.clone();
         }
+        p.windows = platform == rc_proto::proto::PLATFORM_WINDOWS;
         if peer_form != FORM_UNKNOWN {
             p.form = peer_form;
         }
@@ -3815,6 +3841,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     if !name.is_empty() {
                         p.name = name.clone();
                     }
+                    p.windows = platform == rc_proto::proto::PLATFORM_WINDOWS;
                     if peer_form != FORM_UNKNOWN {
                         p.form = peer_form;
                     }
@@ -4163,6 +4190,7 @@ fn emit_devices(inner: &Arc<Inner>) {
                 has_self_hosted_relay,
                 ask: p.ask.as_str().into(),
                 error,
+                windows: p.windows,
                 wol_mac,
             });
         }

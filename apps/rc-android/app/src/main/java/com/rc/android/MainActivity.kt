@@ -487,6 +487,7 @@ class MainActivity : ComponentActivity() {
                                         vm.retryDevice(it.id)
                                         vm.showToast(strings.toastRechecking)
                                     },
+                                    onUpdateWindows = vm::updateWindows,
                                     onWakeDevice = { vm.wakeDevice(it) },
                                 )
                                 settingsTransition.AnimatedVisibility(

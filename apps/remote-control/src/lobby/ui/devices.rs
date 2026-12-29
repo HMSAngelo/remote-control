@@ -938,6 +938,24 @@ impl App {
                 }
                 any = true;
                 section_head(ui, title, Some(note));
+                if !self.host_only && ds.iter().any(|d| d.auto && d.can_remote_update()) {
+                    let busy = self.remote_update.upgrade().is_some();
+                    ui.menu_button(tr("远程升级 Windows", "Update remote Windows PC"), |ui| {
+                        ui.label(tr("选择一台电脑，升级会重启远程服务", "Choose a PC; updating restarts its service"));
+                        for d in ds.iter().filter(|d| d.auto && d.can_remote_update()) {
+                            let online = matches!(d.status, Status::Online { .. });
+                            let state = if !online { tr("离线", "Offline") }
+                                else if busy { tr("升级任务进行中", "Update in progress") }
+                                else { &d.version };
+                            let label = format!("{}  ·  {}  ·  {}", d.name, &d.id.to_string()[..8], state);
+                            if ui.add_enabled(online && !busy, egui::Button::new(label)).clicked() {
+                                ui.close();
+                                self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 self.dev_grid(ui, &ds, &sessions, at_own_relay);
             }
             let empty = !any && !snap.me.is_empty();
