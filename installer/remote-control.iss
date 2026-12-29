@@ -1,6 +1,6 @@
 #define MyAppName "Royal Air Force"
 #ifndef MyAppVersion
-#define MyAppVersion "1.9.12"
+#define MyAppVersion "1.9.13"
 #endif
 #define MyAppPublisher "HMSAngelo"
 #define MyAppExeName "remote-control.exe"

@@ -1,5 +1,50 @@
 use super::*;
 
+// Never enumerate network adapters or read installation files in the paint loop.
+// One pending task per lobby, including when switching pages rapidly.
+#[derive(Default)]
+pub(super) struct SettingsInfo {
+    mac: Option<String>,
+    refreshed: Option<Instant>,
+    pending: Option<std::sync::mpsc::Receiver<(Option<String>, crate::term::SkillState)>>,
+    ready: bool,
+}
+
+impl SettingsInfo {
+    fn poll(&mut self, ctx: &egui::Context) -> Option<crate::term::SkillState> {
+        use std::sync::mpsc::{channel, TryRecvError};
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok((mac, skill)) => {
+                    self.pending = None;
+                    self.mac = mac;
+                    self.ready = true;
+                    self.refreshed = Some(Instant::now());
+                    return Some(skill);
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.refreshed = Some(Instant::now());
+                }
+            }
+        }
+        if self.refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            let (tx, rx) = channel();
+            let repaint = ctx.clone();
+            if std::thread::Builder::new().name("settings-info".into()).spawn(move || {
+                let result = (crate::wol::local_primary_mac(), crate::term::skill_state());
+                if tx.send(result).is_ok() { repaint.request_repaint(); }
+            }).is_ok() {
+                self.pending = Some(rx);
+            } else {
+                self.refreshed = Some(Instant::now());
+            }
+        }
+        None
+    }
+}
+
 impl App {
     pub(super) fn settings(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         // The page spaces its parts itself (the demo's margins); put back at the end.
@@ -14,7 +59,10 @@ impl App {
         let mut open_trans_settings = false;
         let mut theme_toast: Option<String> = None;
         let mut pending_self_action: Option<crate::doctor::FixAction> = None;
-        let (_, self_fixing, _, _) = self.net_check.snapshot();
+        if let Some(skill) = self.settings_info.poll(ui.ctx()) {
+            self.skill_state = skill;
+        }
+        let (check_running, check_fixing, check_report, check_collapsed) = self.net_check.snapshot();
         let theme_diy_open = &mut self.theme_diy_open;
         let theme_save_due = &mut self.theme_save_due;
         let show_trans_row = theme::has_backdrop() && !theme::transparency_enabled();
@@ -255,7 +303,7 @@ impl App {
                     .desc(mpo_desc)
                     .right_width(170.0)
                     .show(ui, |ui| {
-                        let busy = self_fixing.is_some();
+                        let busy = check_fixing.is_some();
                         if mpo_disabled {
                             if Btn::new(tr("恢复默认 MPO", "Restore MPO"))
                                 .icon(ic::SHIELD)
@@ -276,7 +324,7 @@ impl App {
                         }
                     });
             }
-            if let Some(mac) = crate::wol::local_primary_mac() {
+            if let Some(mac) = &self.settings_info.mac {
                 let mac_desc = if is_en() {
                     format!("Primary LAN MAC: {mac} (auto-shared with trusted My Devices for Wake-on-LAN)")
                 } else {
@@ -310,7 +358,6 @@ impl App {
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);
         let net_hi = self.settings_highlight(ui.ctx(), SettingsTarget::NetCheck);
-        let (check_running, check_fixing, check_report, check_collapsed) = self.net_check.snapshot();
         let mut start_check = false;
         let mut toggle_collapse = false;
         let mut pending_action: Option<crate::doctor::FixAction> = None;
@@ -595,7 +642,7 @@ impl App {
             crate::term::SkillState::Installed => tr("已安装 · 支持 Claude Code、Codex", "Installed · Claude Code & Codex"),
             crate::term::SkillState::Outdated => tr("已安装（当前程序路径或版本已变更）", "Installed (executable path or version changed)"),
         };
-        if !snap.host_only {
+        if !snap.host_only && self.settings_info.ready {
             set_head(ui, tr("AI 集成", "AI Integration"), None);
             group(ui, |ui| {
                 Item::new(Lead::Icon(ic::BOT), tr("配置 AI Skills", "Configure AI Skills"))
@@ -657,7 +704,9 @@ impl App {
                     }
                 },
             }
-            self.skill_state = crate::term::skill_state();
+            // Discard any older worker response after an explicit installation change.
+            self.settings_info = SettingsInfo { mac: self.settings_info.mac.take(), ..Default::default() };
+            ui.ctx().request_repaint();
         }
 
         if !self.host_only && snap.fleet_mode {
@@ -1398,4 +1447,18 @@ impl App {
         }
     }
 
+}
+
+#[test]
+fn settings_redraw_never_waits_for_adapter_scan() {
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut cache = SettingsInfo { pending: Some(rx), ..Default::default() };
+    for _ in 0..1000 { assert!(cache.poll(&ctx).is_none()); }
+    tx.send((None, crate::term::SkillState::NotInstalled)).unwrap();
+    assert!(cache.poll(&ctx).is_some());
+    let start = Instant::now();
+    for _ in 0..10000 { std::hint::black_box(cache.poll(&ctx)); }
+    eprintln!("settings 10000 cached polls: {:?}", start.elapsed());
+    assert!(cache.ready && cache.pending.is_none() && cache.mac.is_none());
 }

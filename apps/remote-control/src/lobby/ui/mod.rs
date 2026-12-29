@@ -277,6 +277,7 @@ pub struct App {
     highlight_settings: Option<(SettingsTarget, Instant)>,
     pub(super) focus_name: bool,
     pub(super) skill_state: crate::term::SkillState,
+    settings_info: settings::SettingsInfo,
     self_update: SelfUpdate,
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
@@ -344,7 +345,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 scroll_to_settings: None,
                 highlight_settings: None,
                 focus_name: false,
-                skill_state: crate::term::skill_state(),
+                skill_state: crate::term::SkillState::NotInstalled,
+                settings_info: Default::default(),
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
@@ -768,11 +770,9 @@ impl App {
             if page != Page::Devices {
                 self.renaming = None;
             }
-            if page == Page::Settings {
-                self.skill_state = crate::term::skill_state();
-            }
             self.page = page;
-            self.page_anim = Some(Instant::now());
+            // Settings should be legible on the first frame, not start transparent.
+            self.page_anim = (page != Page::Settings).then(Instant::now);
         }
     }
 
